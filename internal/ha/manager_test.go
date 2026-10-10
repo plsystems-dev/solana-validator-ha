@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	solanago "github.com/gagliardetto/solana-go"
 	"github.com/sol-strategies/solana-validator-ha/internal/config"
 	"github.com/sol-strategies/solana-validator-ha/internal/gossip"
+	"github.com/sol-strategies/solana-validator-ha/internal/recording"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1243,4 +1246,56 @@ func TestEnsureHAState_UnexpectedIdentityCannotPromote(t *testing.T) {
 	manager.ensureHAState()
 	require.Equal(t, "idle", manager.cache.GetState().FailoverStatus,
 		"a healthy node with an unrelated identity must never enter the active transition")
+}
+
+func TestEnsureHAState_RecordsActivationCommandFailure(t *testing.T) {
+	const reason = "cannot positively fence peer; staying passive"
+	cfg := createTestConfig()
+	server := identityRPCServer(t, cfg.Validator.Identities.PassivePubkey())
+	cfg.Validator.RPCURL = server.URL
+	cfg.Failover.DryRun = false
+	cfg.Failover.Active = config.Role{
+		Name: "active", Command: "/bin/sh",
+		Args: []string{"-c", "printf '%s\\n' '" + reason + "' >&2; exit 1"},
+	}
+	cfg.Failover.Recording = config.Recording{Enabled: true, OutputDir: t.TempDir()}
+	manager := NewManager(NewManagerOptions{Cfg: cfg, GetPublicIPFunc: mockPublicIPFunc})
+	require.NoError(t, manager.initialize())
+	t.Cleanup(manager.cancel)
+	manager.gossipState.SetRefreshNoOpForTest(true)
+	seedGossipPeers(manager, map[string]gossip.PeerState{
+		"test-validator": {IP: manager.peerSelf.IP, Name: "test-validator", Pubkey: cfg.Validator.Identities.PassivePubkey()},
+	})
+	manager.gossipState.LeaderlessSamplesCount = cfg.Failover.LeaderlessSamplesThreshold
+	manager.localState.SetForceHealthyForTest(true)
+	manager.localState.SetHealthySinceForTest(time.Now().Add(-time.Hour))
+
+	// Exercise the real subprocess through the complete decision/recording
+	// path with the same failure seen in the incident.
+	manager.ensureHAState()
+
+	var event struct {
+		Timeline []recording.TimelineEntry `json:"timeline"`
+		Outcome  *struct {
+			Result string `json:"result"`
+			ToNode string `json:"to_node"`
+			Error  string `json:"error"`
+		} `json:"outcome"`
+	}
+	require.Eventually(t, func() bool {
+		files, globErr := filepath.Glob(filepath.Join(cfg.Failover.Recording.OutputDir, "*-recording.json"))
+		if globErr != nil || len(files) != 1 {
+			return false
+		}
+		data, readErr := os.ReadFile(files[0])
+		return readErr == nil && json.Unmarshal(data, &event) == nil && event.Outcome != nil
+	}, time.Second, time.Millisecond)
+	require.Equal(t, "activation_failed", event.Outcome.Result)
+	require.Equal(t, "unknown", event.Outcome.ToNode)
+	require.Contains(t, event.Outcome.Error, reason)
+	require.Contains(t, event.Outcome.Error, "exit status 1")
+	require.NotEmpty(t, event.Timeline)
+	last := event.Timeline[len(event.Timeline)-1]
+	require.Equal(t, "ensure_active_failed", last.Event)
+	require.Contains(t, last.Detail, reason)
 }

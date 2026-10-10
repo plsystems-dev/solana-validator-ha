@@ -584,18 +584,18 @@ func (m *Manager) ensureHAState() {
 		rec.AddEvent("ensure_active_start", "")
 	}
 	ensureActiveStart := time.Now()
-	m.ensureActive()
+	activationErr := m.ensureActive()
 	if rec != nil {
 		duration := time.Since(ensureActiveStart).Round(time.Millisecond)
-		if m.localState.IsSelfActive() {
+		if activationErr == nil {
 			rec.AddEvent("confirmed_active", fmt.Sprintf("duration=%s", duration))
 			rec.WriteAsync(m.recordingOutputDir, recording.Outcome{
 				Result: "became_active", FromNode: fromNode, ToNode: m.cfg.Validator.Name,
 			})
 		} else {
-			rec.AddEvent("ensure_active_failed", fmt.Sprintf("duration=%s", duration))
+			rec.AddEvent("ensure_active_failed", fmt.Sprintf("duration=%s error=%s", duration, activationErr))
 			rec.WriteAsync(m.recordingOutputDir, recording.Outcome{
-				Result: "became_active_unconfirmed", FromNode: fromNode, ToNode: m.cfg.Validator.Name,
+				Result: "activation_failed", FromNode: fromNode, ToNode: "unknown", Error: activationErr.Error(),
 			})
 		}
 	}
@@ -689,7 +689,7 @@ func (m *Manager) ensurePassive() {
 // ensureActive makes the node active - this should be idempotent in setting the  active role
 // safest thing would be to to ensure validator service alywas starts with passive identity
 // and the failover.passive.command simply retsarts the validator service
-func (m *Manager) ensureActive() {
+func (m *Manager) ensureActive() error {
 	var err error
 	activePubkey := m.cfg.Validator.Identities.ActivePubkey()
 	m.logger.Info("becoming active", "pubkey", activePubkey)
@@ -712,7 +712,7 @@ func (m *Manager) ensureActive() {
 	}
 	if err != nil {
 		m.logger.Error("failed to run pre-active hooks", "error", err)
-		return
+		return fmt.Errorf("pre-active hooks: %w", err)
 	}
 
 	// run active command
@@ -727,7 +727,7 @@ func (m *Manager) ensureActive() {
 	})
 	if err != nil {
 		m.logger.Warn("failed to run active command", "error", err)
-		return
+		return fmt.Errorf("active command: %w", err)
 	}
 
 	// run post hooks
@@ -747,10 +747,11 @@ func (m *Manager) ensureActive() {
 		m.logger.Error("this node is not active as reported by local rpc - unable to become active in failover",
 			"active_pubkey", activePubkey,
 		)
-		return
+		return fmt.Errorf("local RPC did not confirm active identity %s", activePubkey)
 	}
 
 	m.logger.Info("we are confirmed to be active", "active_pubkey", activePubkey)
+	return nil
 }
 
 // startHealthyTracker starts a goroutine that samples the local validator health on its own
