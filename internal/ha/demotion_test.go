@@ -83,6 +83,7 @@ func TestEnsurePassive_Outcomes(t *testing.T) {
 	}{
 		{name: "passive identity confirmed", identity: func(cfg *config.Config) string { return cfg.Validator.Identities.PassivePubkey() }, want: outcomeDemotedPassive},
 		{name: "still active", identity: func(cfg *config.Config) string { return cfg.Validator.Identities.ActivePubkey() }, want: outcomeDemotionFailed},
+		{name: "unrelated identity", identity: func(cfg *config.Config) string { return "11111111111111111111111111111111" }, want: outcomeDemotionFailed},
 		{name: "validator not answering", want: outcomeDemotedValidatorDown},
 	}
 	for _, tt := range tests {
@@ -107,39 +108,24 @@ func TestEnsurePassive_Outcomes(t *testing.T) {
 	}
 }
 
-func TestEnsureHAState_DemotionWithValidatorDownIsNotRepeated(t *testing.T) {
-	dir := t.TempDir()
-	manager := newDemotionCandidate(t, unreachableRPCURL(t), dir)
-
-	manager.ensureHAState()
-	if got := manager.cache.GetState().FailoverStatus; got != "becoming_passive" {
-		t.Fatalf("first poll: FailoverStatus = %q, want becoming_passive", got)
+func TestEnsureHAState_UnknownLocalIdentityDoesNotRequestDemotion(t *testing.T) {
+	manager := newDemotionCandidate(t, unreachableRPCURL(t), "")
+	for range 2 {
+		manager.ensureHAState()
 	}
-	if got := waitForRecordingOutcome(t, dir); got != outcomeDemotedValidatorDown {
-		t.Errorf("recording outcome = %q, want %q", got, outcomeDemotedValidatorDown)
-	}
-	manager.cfg.Failover.Recording.Enabled = false // the next poll opens a new incident nobody reads
-
-	manager.ensureHAState()
-	if got := manager.cache.GetState().FailoverStatus; got != "idle" {
-		t.Errorf("second poll: FailoverStatus = %q, want idle: the passive command must not run again while the validator is down", got)
+	if !manager.cache.GetState().CommandStartedAt.IsZero() {
+		t.Fatal("unknown local identity must not authorize a role change")
 	}
 }
-
-func TestEnsureHAState_DemotesAgainOnceValidatorAnswers(t *testing.T) {
+func TestEnsureHAState_RecoveredActiveWaitsForAuthenticatedReconciliation(t *testing.T) {
 	local := newLocalValidatorStub(t, 1000, "")
 	manager := newDemotionCandidate(t, local.url, "")
-	manager.demotedWithLocalRPCDown = true // an earlier demotion happened while the validator was down
+	manager.demotedWithLocalRPCDown = true
 	local.mu.Lock()
-	local.identity = manager.cfg.Validator.Identities.ActivePubkey() // it came back active
+	local.identity = manager.cfg.Validator.Identities.ActivePubkey()
 	local.mu.Unlock()
-
 	manager.ensureHAState()
-
-	if got := manager.cache.GetState().FailoverStatus; got != "becoming_passive" {
-		t.Errorf("FailoverStatus = %q, want becoming_passive", got)
-	}
-	if manager.demotedWithLocalRPCDown {
-		t.Error("demotedWithLocalRPCDown is still set after the local RPC answered")
+	if !manager.cache.GetState().CommandStartedAt.IsZero() {
+		t.Fatal("gossip omission must not demote a recovered active")
 	}
 }

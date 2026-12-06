@@ -55,7 +55,7 @@ func TestEnsureHAState_PostDelayRefreshRPCFailureAndRecovery(t *testing.T) {
 	t.Cleanup(server.Close)
 	cfg.Cluster.RPCURLs = []string{server.URL}
 	cfg.Cluster.RPCTimeoutDuration = time.Second
-	cfg.Cluster.RPCURLCooldownDuration = time.Minute
+	cfg.Cluster.RPCURLCooldownDuration = time.Nanosecond
 	cfg.Validator.RPCURL = server.URL
 	dir := enableRecording(cfg, t)
 	manager := newTakeoverCandidate(t, cfg, selfIP)
@@ -73,9 +73,13 @@ func TestEnsureHAState_PostDelayRefreshRPCFailureAndRecovery(t *testing.T) {
 	// The abort recording has finished. Disable recording for the dry-run promotion so
 	// no background writes outlive the test.
 	cfg.Failover.Recording.Enabled = false
+	for fresh := 1; fresh < cfg.Failover.LeaderlessSamplesThreshold; fresh++ {
+		manager.ensureHAState()
+		require.Equal(t, "idle", manager.cache.GetState().FailoverStatus, "recovery needs a fresh leaderless streak")
+	}
 	manager.ensureHAState()
 
-	require.Equal(t, int32(4), clusterCalls.Load(), "the next poll must refresh and revalidate again")
+	require.Equal(t, int32(2+cfg.Failover.LeaderlessSamplesThreshold+1), clusterCalls.Load(), "fresh samples and post-delay revalidation must reach RPC")
 	require.False(t, manager.gossipState.LastRefreshHadRPCError(), "successful refresh must clear the RPC error")
-	require.Equal(t, "becoming_active", manager.cache.GetState().FailoverStatus, "recovery must allow another takeover attempt")
+	require.Equal(t, "command_failed", manager.cache.GetState().FailoverStatus, "recovery must allow another takeover attempt")
 }

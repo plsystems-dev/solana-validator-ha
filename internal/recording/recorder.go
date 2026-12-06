@@ -9,14 +9,25 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/sol-strategies/solana-validator-ha/internal/logging"
 )
 
 // Recorder accumulates a FailoverEvent and writes it to disk asynchronously when complete.
 // It is not safe for concurrent use; callers must drive it from a single goroutine.
+const (
+	maxIncidentSamples  = 256
+	maxIncidentTimeline = 128
+	maxDetailBytes      = 4096
+	writeQueueSize      = 16
+)
+
 type Recorder struct {
-	mu      sync.Mutex
-	event   FailoverEvent
-	started time.Time
+	queue      chan writeJob
+	preSamples int
+	mu         sync.Mutex
+	event      FailoverEvent
+	started    time.Time
 }
 
 type writeJob struct {
@@ -27,7 +38,12 @@ type writeJob struct {
 	onError func(error)
 }
 
-var writeQueue = make(chan writeJob, 128)
+var writeQueue = make(chan writeJob, writeQueueSize)
+var droppedWrites atomic.Uint64
+
+// DroppedWrites counts recording jobs rejected by a full bounded writer queue.
+func DroppedWrites() uint64 { return droppedWrites.Load() }
+
 var incidentSequence atomic.Uint64
 
 func init() {
@@ -55,15 +71,22 @@ func init() {
 // New creates a Recorder seeded with node metadata, config, and a pre-failover gossip ring
 // snapshot. detectedAt is when the failover condition (delinquency / threshold) was first seen.
 func New(node NodeInfo, cfg ConfigSnapshot, detectedAt time.Time, ringSnapshot []GossipSample) *Recorder {
+	omitted := max(0, len(ringSnapshot)-ringSize)
+	samples := make([]GossipSample, len(ringSnapshot)-omitted, maxIncidentSamples)
+	copy(samples, ringSnapshot[omitted:])
 	return &Recorder{
-		started: time.Now(),
+		started:    time.Now(),
+		queue:      writeQueue,
+		preSamples: len(samples),
 		event: FailoverEvent{
-			SchemaVersion: SchemaVersion,
-			IncidentID:    fmt.Sprintf("%x-%d", detectedAt.UnixNano(), incidentSequence.Add(1)),
-			Node:          node,
-			Config:        cfg,
-			DetectedAt:    detectedAt,
-			GossipSamples: ringSnapshot,
+			SchemaVersion:        SchemaVersion,
+			IncidentID:           fmt.Sprintf("%x-%d", detectedAt.UnixNano(), incidentSequence.Add(1)),
+			Node:                 node,
+			Config:               cfg,
+			DetectedAt:           detectedAt,
+			GossipSamples:        samples,
+			DroppedGossipSamples: uint64(omitted),
+			Timeline:             make([]TimelineEntry, 0, maxIncidentTimeline),
 		},
 	}
 }
@@ -76,19 +99,28 @@ func (r *Recorder) AddSample(s GossipSample) {
 	if s.ElapsedMillis == 0 && !r.event.DetectedAt.IsZero() {
 		s.ElapsedMillis = s.SampledAt.Sub(r.event.DetectedAt).Milliseconds()
 	}
-	r.event.GossipSamples = append(r.event.GossipSamples, s)
+	if appendBounded(&r.event.GossipSamples, s, maxIncidentSamples, r.preSamples) {
+		r.event.DroppedGossipSamples++
+	}
 }
 
 // AddEvent appends a named timeline entry with the current UTC time.
 func (r *Recorder) AddEvent(event, detail string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.event.Timeline = append(r.event.Timeline, TimelineEntry{
+	detail = logging.Redact(detail)
+	if len(detail) > maxDetailBytes {
+		r.event.TruncatedDetailBytes += uint64(len(detail) - maxDetailBytes)
+		detail = detail[:maxDetailBytes]
+	}
+	if appendBounded(&r.event.Timeline, TimelineEntry{
 		At:            time.Now().UTC(),
 		Event:         event,
 		Detail:        detail,
 		ElapsedMillis: time.Since(r.started).Milliseconds(),
-	})
+	}, maxIncidentTimeline, 1) {
+		r.event.DroppedTimelineEntries++
+	}
 }
 
 // CheckpointAsync atomically refreshes the recoverable .partial recording.
@@ -115,19 +147,27 @@ func (r *Recorder) DiscardAsync(outputDir string, onError func(error)) {
 	path := filepath.Join(outputDir, r.filename()) + ".partial"
 	r.mu.Unlock()
 	job := writeJob{path: path, discard: true, onError: onError}
-	select {
-	case writeQueue <- job:
-	default:
-		go func() { writeQueue <- job }()
-	}
+	r.submit(job)
 }
 
 func (r *Recorder) enqueue(outputDir string, final bool, outcome *Outcome, onError func(error)) {
 	r.mu.Lock()
 	if outcome != nil {
+		outcome.Error = logging.Redact(outcome.Error)
+		if len(outcome.Error) > maxDetailBytes {
+			r.event.TruncatedDetailBytes += uint64(len(outcome.Error) - maxDetailBytes)
+			outcome.Error = outcome.Error[:maxDetailBytes]
+		}
 		r.event.Outcome = outcome
 		now := time.Now().UTC()
 		r.event.CompletedAt = &now
+	}
+	// When storage is already saturated, avoid repeatedly serializing a whole
+	// incident just to discard it. submit still checks capacity after serialization.
+	if len(r.queue) == cap(r.queue) {
+		r.mu.Unlock()
+		r.drop(writeJob{final: final, onError: onError})
+		return
 	}
 	data, err := json.MarshalIndent(r.event, "", "  ")
 	path := filepath.Join(outputDir, r.filename())
@@ -142,22 +182,34 @@ func (r *Recorder) enqueue(outputDir string, final bool, outcome *Outcome, onErr
 		path += ".partial"
 	}
 	job := writeJob{path: path, data: data, final: final, onError: onError}
-	if final {
-		select {
-		case writeQueue <- job:
-		default:
-			// Never hold the HA decision path behind disk I/O. The latest partial remains
-			// recoverable if the process exits before this queued final write completes.
-			go func() { writeQueue <- job }()
-		}
-		return
+	r.submit(job)
+}
+
+// Keep the original pre-incident context (or the first timeline entry) and
+// the newest bounded tail. Counter fields make the omitted middle explicit.
+func appendBounded[T any](items *[]T, item T, limit, preserve int) bool {
+	if len(*items) < limit {
+		*items = append(*items, item)
+		return false
 	}
+	copy((*items)[preserve:], (*items)[preserve+1:])
+	(*items)[limit-1] = item
+	return true
+}
+
+// Storage failure must never create an unbounded queue of goroutines. A
+// previously written partial remains recoverable if a final job is dropped.
+func (r *Recorder) submit(job writeJob) {
 	select {
-	case writeQueue <- job:
+	case r.queue <- job:
 	default:
-		if onError != nil {
-			onError(fmt.Errorf("recording checkpoint queue is full"))
-		}
+		r.drop(job)
+	}
+}
+func (r *Recorder) drop(job writeJob) {
+	droppedWrites.Add(1)
+	if job.onError != nil {
+		job.onError(fmt.Errorf("recording writer queue full; dropped job final=%t discard=%t", job.final, job.discard))
 	}
 }
 

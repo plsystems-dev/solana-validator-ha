@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"github.com/sol-strategies/solana-validator-ha/internal/logging"
 	"io"
 	"net"
 	"net/http"
@@ -21,8 +22,10 @@ var publicIPServices = []string{
 
 // Validator represents the local validator configuration
 type Validator struct {
+	VoteAccountPubkey   string              `koanf:"vote_account_pubkey"`
 	Name                string              `koanf:"name"`
 	RPCURL              string              `koanf:"rpc_url"`
+	PublicIPOverride    string              `koanf:"public_ip"`
 	PublicIPServiceURLs []string            `koanf:"public_ip_service_urls"`
 	Identities          ValidatorIdentities `koanf:"identities"`
 }
@@ -37,12 +40,12 @@ type Validator struct {
 // a public key is supplied, the daemon operates in pubkey-only mode for that
 // identity. The keypair file takes precedence if both are set.
 type ValidatorIdentities struct {
-	ActiveKeyPairFile   string               `koanf:"active"`
-	ActiveKeyPair       *solanago.PrivateKey  `koanf:"-"`
-	ActivePubkeyStr     string               `koanf:"active_pubkey"`
-	PassiveKeyPairFile  string               `koanf:"passive"`
-	PassiveKeyPair      *solanago.PrivateKey  `koanf:"-"`
-	PassivePubkeyStr    string               `koanf:"passive_pubkey"`
+	ActiveKeyPairFile  string               `koanf:"active"`
+	ActiveKeyPair      *solanago.PrivateKey `koanf:"-"`
+	ActivePubkeyStr    string               `koanf:"active_pubkey"`
+	PassiveKeyPairFile string               `koanf:"passive"`
+	PassiveKeyPair     *solanago.PrivateKey `koanf:"-"`
+	PassivePubkeyStr   string               `koanf:"passive_pubkey"`
 }
 
 // ActivePubkey returns the active identity public key string.
@@ -108,9 +111,23 @@ func (v *ValidatorIdentities) Validate() (err error) {
 
 // Validate validates the validator configuration
 func (v *Validator) Validate() error {
+	if v.VoteAccountPubkey != "" {
+		if _, err := solanago.PublicKeyFromBase58(v.VoteAccountPubkey); err != nil {
+			return fmt.Errorf("validator.vote_account_pubkey: %w", err)
+		}
+	}
 	// validator.name must be defined
 	if v.Name == "" {
 		return fmt.Errorf("validator.name must be defined")
+	}
+
+	// A configured public IP makes peer identity deterministic and avoids an
+	// external IP-discovery dependency during daemon startup.
+	if v.PublicIPOverride != "" {
+		ip := net.ParseIP(v.PublicIPOverride)
+		if ip == nil || ip.To4() == nil {
+			return fmt.Errorf("validator.public_ip must be a valid IPv4 address")
+		}
 	}
 
 	// validator.rpc_url must be a valid URL
@@ -119,21 +136,21 @@ func (v *Validator) Validate() error {
 	}
 	parsedURL, err := url.Parse(v.RPCURL)
 	if err != nil {
-		return fmt.Errorf("validator.rpc_url must be a valid URL: %w", err)
+		return fmt.Errorf("validator.rpc_url must be a valid URL: %w", logging.RedactError(err))
 	}
 	// Additional validation: must have a scheme and host
 	if parsedURL.Scheme == "" || parsedURL.Host == "" {
-		return fmt.Errorf("validator.rpc_url must be a valid URL: invalid URL %s", v.RPCURL)
+		return fmt.Errorf("validator.rpc_url must be a valid URL: invalid URL %s", logging.Redact(v.RPCURL))
 	}
 
 	// validator.public_ip_service_urls must be a valid URL
 	for _, publicIPServiceURL := range v.PublicIPServiceURLs {
 		parsedURL, err := url.Parse(publicIPServiceURL)
 		if err != nil {
-			return fmt.Errorf("validator.public_ip_service_urls must be a valid URL: %w", err)
+			return fmt.Errorf("validator.public_ip_service_urls must be a valid URL: %w", logging.RedactError(err))
 		}
 		if parsedURL.Scheme == "" || parsedURL.Host == "" {
-			return fmt.Errorf("validator.public_ip_service_urls must be a valid URL: invalid URL %s", publicIPServiceURL)
+			return fmt.Errorf("validator.public_ip_service_urls must be a valid URL: invalid URL %s", logging.Redact(publicIPServiceURL))
 		}
 	}
 
@@ -162,6 +179,10 @@ func (v *Validator) SetDefaults() {
 // PublicIP returns the public IP address of the validator using the public IP service URLs
 // returns the first successful response
 func (v *Validator) PublicIP() (string, error) {
+	if v.PublicIPOverride != "" {
+		return v.PublicIPOverride, nil
+	}
+
 	for _, publicIPServiceURL := range v.PublicIPServiceURLs {
 		response, err := http.Get(publicIPServiceURL)
 		if err != nil {
@@ -170,7 +191,7 @@ func (v *Validator) PublicIP() (string, error) {
 		defer response.Body.Close()
 		body, err := io.ReadAll(response.Body)
 		if err != nil {
-			log.Warn("failed to read response body from public IP service", "error", err, "service_url", publicIPServiceURL)
+			log.Warn("failed to read response body from public IP service", "error", err, "service_url", logging.Redact(publicIPServiceURL))
 			continue
 		}
 
@@ -188,10 +209,10 @@ func (v *Validator) PublicIP() (string, error) {
 		// validate the IP address is a valid IPv4 address
 		ip := net.ParseIP(sanitizedIP)
 		if ip == nil || ip.To4() == nil {
-			log.Warn("invalid IPv4 address returned from public IP service", "ip", sanitizedIP, "service_url", publicIPServiceURL)
+			log.Warn("invalid IPv4 address returned from public IP service", "ip", sanitizedIP, "service_url", logging.Redact(publicIPServiceURL))
 			continue
 		}
 		return sanitizedIP, nil
 	}
-	return "", fmt.Errorf("failed to get public IP from any public IP service URLs: %v", v.PublicIPServiceURLs)
+	return "", fmt.Errorf("failed to get public IP from any public IP service URLs: %v", logging.RedactURLs(v.PublicIPServiceURLs))
 }

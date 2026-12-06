@@ -335,7 +335,7 @@ func TestContextCancellation(t *testing.T) {
 	result, err := client.GetHealth(ctx)
 	assert.Error(t, err)
 	assert.Empty(t, result)
-	assert.Contains(t, err.Error(), "method call failed on all RPC endpoints")
+	assert.Contains(t, err.Error(), "context canceled")
 }
 
 func TestComplexClusterNodesResponse(t *testing.T) {
@@ -414,19 +414,19 @@ func TestGetURLsToTry(t *testing.T) {
 			name:              "with last successful URL",
 			urls:              []string{"url1", "url2", "url3"},
 			lastSuccessfulURL: "url2",
-			expected:          []string{"url1", "url3", "url2"},
+			expected:          []string{"url2", "url1", "url3"},
 		},
 		{
 			name:              "last successful URL is first",
 			urls:              []string{"url1", "url2", "url3"},
 			lastSuccessfulURL: "url1",
-			expected:          []string{"url2", "url3", "url1"},
+			expected:          []string{"url1", "url2", "url3"},
 		},
 		{
 			name:              "last successful URL is last",
 			urls:              []string{"url1", "url2", "url3"},
 			lastSuccessfulURL: "url3",
-			expected:          []string{"url1", "url2", "url3"},
+			expected:          []string{"url3", "url1", "url2"},
 		},
 	}
 
@@ -441,7 +441,7 @@ func TestGetURLsToTry(t *testing.T) {
 	}
 }
 
-func TestLastSuccessfulURLAvoidance(t *testing.T) {
+func TestLastSuccessfulURLPreferred(t *testing.T) {
 	// Create multiple mock servers that track which one was called
 	var callCounts = make(map[string]int)
 
@@ -506,7 +506,7 @@ func TestLastSuccessfulURLAvoidance(t *testing.T) {
 	// With 3 URLs and first successful URL being avoided initially,
 	// the pattern should try the other 2 URLs first, then fallback to the first
 	if count, exists := callCounts[firstSuccessfulURL]; exists {
-		assert.True(t, count <= 1, "First successful URL should be used minimally for throttling protection")
+		assert.Equal(t, 3, count, "The known capable provider should handle subsequent observations")
 	}
 }
 
@@ -561,7 +561,7 @@ func TestLastSuccessfulURLWithFailures(t *testing.T) {
 	// Verify behavior: failing server should be tried when it's not the last successful URL
 	assert.True(t, callCounts[urls[0]] >= 1, "Failing server should have been tried at least once")
 	assert.True(t, callCounts[urls[1]] > 0, "Server 1 should have handled some requests")
-	assert.True(t, callCounts[urls[2]] > 0, "Server 2 should have handled some requests")
+	assert.Zero(t, callCounts[urls[2]], "Do not rotate into unneeded providers while a known-good provider succeeds")
 
 	// Total successful calls should equal the working servers' call counts
 	successfulCalls := callCounts[urls[1]] + callCounts[urls[2]]
@@ -609,7 +609,7 @@ func TestUnreachableURLIsCooledDownAfterTimeout(t *testing.T) {
 		require.NoError(t, err)
 	}
 	assert.Less(t, time.Since(start), 150*time.Millisecond)
-	assert.Equal(t, []string{healthy.URL, hung.URL}, c.getURLsToTry())
+	assert.Equal(t, []string{healthy.URL}, c.getURLsToTry())
 }
 
 func TestRefusedURLIsCooledDown(t *testing.T) {

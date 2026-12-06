@@ -1,12 +1,14 @@
 package config
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/charmbracelet/log"
 	"github.com/iancoleman/strcase"
 	"github.com/sol-strategies/solana-validator-ha/internal/command"
 	"github.com/sol-strategies/solana-validator-ha/internal/constants"
+	"github.com/sol-strategies/solana-validator-ha/internal/logging"
 )
 
 // Hooks represents a pre/post hook command
@@ -25,6 +27,7 @@ type Hook struct {
 
 // HookRunOptions represents options for running a hook
 type HookRunOptions struct {
+	Context      context.Context
 	HookType     string // "pre" or "post"
 	DryRun       bool
 	LoggerPrefix string
@@ -33,6 +36,7 @@ type HookRunOptions struct {
 
 // HooksRunOptions represents options for running hooks
 type HooksRunOptions struct {
+	Context      context.Context
 	DryRun       bool
 	LoggerPrefix string
 	LoggerArgs   []any
@@ -79,13 +83,14 @@ func (h *Hook) Validate(allowMustSucceed bool) error {
 func (h *Hook) Run(opts HookRunOptions) error {
 	loggerArgs := []any{
 		"hook_name", strcase.ToSnake(h.Name),
-		"command", h.Command,
-		"args", h.Args,
+		"command", logging.Redact(h.Command),
+		"args", logging.SafeValue(h.Args),
 		"dry_run", opts.DryRun,
 	}
 	loggerArgs = append(loggerArgs, opts.LoggerArgs...)
 
 	return command.Run(command.RunOptions{
+		Context:      opts.Context,
 		Name:         fmt.Sprintf("%s-hook %s", opts.HookType, h.Name),
 		Command:      h.Command,
 		Args:         h.Args,
@@ -105,7 +110,11 @@ func (h *Hooks) RunPre(opts HooksRunOptions) error {
 
 	// run pre hooks
 	for _, hook := range h.Pre {
+		if opts.Context != nil && opts.Context.Err() != nil {
+			return opts.Context.Err()
+		}
 		err := hook.Run(HookRunOptions{
+			Context:      opts.Context,
 			HookType:     constants.HookTypePre,
 			DryRun:       opts.DryRun,
 			LoggerPrefix: opts.LoggerPrefix,
@@ -131,7 +140,11 @@ func (h *Hooks) RunPost(opts HooksRunOptions) {
 
 	// run post hooks - failures are logged but not returned
 	for _, hook := range h.Post {
+		if opts.Context != nil && opts.Context.Err() != nil {
+			return
+		}
 		err := hook.Run(HookRunOptions{
+			Context:      opts.Context,
 			HookType:     constants.HookTypePost,
 			DryRun:       opts.DryRun,
 			LoggerPrefix: opts.LoggerPrefix,

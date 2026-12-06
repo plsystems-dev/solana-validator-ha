@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/sol-strategies/solana-validator-ha/internal/consensus"
@@ -33,8 +32,8 @@ const (
 	// for example because it is unstaked or left out of the voter set. Any node using it would fail.
 	VetoVoteAccountExcluded = "vote_account_excluded"
 	// VetoFailoverIneffective means the active identity already moved to another node while the
-	// vote account's votes were not landing, and they still are not. The fault is with the shared
-	// vote account, so another failover would not help either.
+	// vote account's votes were not landing. The retry pause is bounded because this
+	// observation cannot prove that the shared account caused both failures.
 	VetoFailoverIneffective = "failover_ineffective"
 )
 
@@ -205,7 +204,7 @@ type alpenglowVerdict struct {
 // the fault is local to the node. If the cluster is not finalizing, everyone's last vote freezes
 // and a failover cannot help.
 func (p *State) evaluateAlpenglowVoting(node solanagorpc.GetClusterNodesResult) alpenglowVerdict {
-	ctx := context.Background()
+	ctx := p.ctx
 	votePubkey, found, err := p.findVotePubkey(ctx, node.Pubkey)
 	if err != nil {
 		return alpenglowVerdict{name: VerdictUnknown, why: "failed to get vote accounts: " + err.Error()}
@@ -218,11 +217,12 @@ func (p *State) evaluateAlpenglowVoting(node solanagorpc.GetClusterNodesResult) 
 	if err != nil {
 		return alpenglowVerdict{name: VerdictUnknown, why: "failed to get vote lag: " + err.Error()}
 	}
-	if !lag.Found || lag.ActivatedStake == 0 {
+	if !lag.Found || (!lag.StakeUnavailable && lag.ActivatedStake == 0) || !lag.NodePubkey.Equals(node.Pubkey) {
 		// Forget the vote account so a replacement is discovered on the next Refresh.
 		delete(p.votePubkeyCache, node.Pubkey.String())
+		p.endUnvotedSpell()
 		return alpenglowVerdict{name: VetoVoteAccountExcluded,
-			why: fmt.Sprintf("vote account %s found=%t activated_stake=%d", votePubkey, lag.Found, lag.ActivatedStake)}
+			why: fmt.Sprintf("vote account %s found=%t activated_stake=%d stake_known=%t node_identity=%s expected=%s", votePubkey, lag.Found, lag.ActivatedStake, !lag.StakeUnavailable, lag.NodePubkey, node.Pubkey)}
 	}
 
 	verdict := alpenglowVerdict{lag: lag, lagKnown: true}
@@ -257,6 +257,23 @@ func (p *State) evaluateAlpenglowVoting(node solanagorpc.GetClusterNodesResult) 
 // the vote account is not in the Alpenglow voter set, or the active identity has already moved
 // while the votes were not landing.
 func (p *State) vetoIneffectiveNotVoting(ctx context.Context, node solanagorpc.GetClusterNodesResult, votePubkey solana.PublicKey, verdict *alpenglowVerdict) {
+	if p.voteAccountPubkey != "" {
+		account, err := p.clusterRPC.GetVoteAccountStatus(ctx, votePubkey)
+		if err != nil {
+			p.logger.Warn("shared vote account diagnostic unavailable", "error", err)
+		} else {
+			if p.accountFingerprint != account.Fingerprint {
+				p.endUnvotedSpell()
+				p.accountFingerprint = account.Fingerprint
+			}
+			why := account.UnusableReason(node.Pubkey.String())
+			if why != "" {
+				verdict.name = VetoVoteAccountExcluded
+				verdict.why = why
+				return
+			}
+		}
+	}
 	excludedWhy, err := p.voterSetExclusion(ctx, votePubkey)
 	switch {
 	case err != nil:
@@ -268,7 +285,7 @@ func (p *State) vetoIneffectiveNotVoting(ctx context.Context, node solanagorpc.G
 		verdict.why = fmt.Sprintf("vote account %s is not in the Alpenglow voter set: %s", votePubkey, excludedWhy)
 		return
 	}
-	nodeIP := strings.Split(*node.Gossip, ":")[0]
+	nodeIP, _ := gossipIP(node)
 	if why, ineffective := p.failoverIneffective(nodeIP, votePubkey); ineffective {
 		verdict.name = VetoFailoverIneffective
 		verdict.why = why
@@ -285,7 +302,7 @@ func (p *State) applyAlpenglowVerdict(node solanagorpc.GetClusterNodesResult, ve
 		return true // forgive rpc error and assume innocence lest we trigger a false-positive failover
 	case VetoFailoverIneffective:
 		p.vetoReason = VetoFailoverIneffective
-		p.logger.Error(fmt.Sprintf("‼️ %s votes are still not landing after the active identity moved - the shared vote account is at fault, so another failover would not help", p.nodeLabel(node)),
+		p.logger.Error(fmt.Sprintf("‼️ %s votes are still not landing after the active identity moved - pausing repeated handovers for the retry cooldown", p.nodeLabel(node)),
 			"detail", verdict.why,
 			"vote_lag_slots", verdict.lag.Slots(),
 		)
@@ -348,6 +365,10 @@ func (p *State) networkStakeGateOpen(now time.Time) (ratio float64, open bool) {
 // unfiltered getVoteAccounts call on first use. Unstaked and delinquent accounts are included,
 // so found is false only when the RPC knows no vote account for the identity.
 func (p *State) findVotePubkey(ctx context.Context, identity solana.PublicKey) (votePubkey solana.PublicKey, found bool, err error) {
+	if p.voteAccountPubkey != "" && identity.String() == p.activePubkey {
+		key, err := solana.PublicKeyFromBase58(p.voteAccountPubkey)
+		return key, err == nil, err
+	}
 	if cached, ok := p.votePubkeyCache[identity.String()]; ok {
 		return cached, true, nil
 	}
@@ -400,7 +421,7 @@ func (p *State) recordLeaderlessSample() {
 // nodeLabel returns "<peer name> <ip>" for log lines, using a placeholder name for peers that
 // are not declared in the config.
 func (p *State) nodeLabel(node solanagorpc.GetClusterNodesResult) string {
-	nodeIP := strings.Split(*node.Gossip, ":")[0]
+	nodeIP, _ := gossipIP(node)
 	if name, ok := p.peerNameFromIP(nodeIP); ok {
 		return name + " " + nodeIP
 	}

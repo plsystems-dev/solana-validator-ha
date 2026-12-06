@@ -13,6 +13,7 @@ import (
 	"github.com/sol-strategies/solana-validator-ha/internal/config"
 	"github.com/sol-strategies/solana-validator-ha/internal/gossip"
 	"github.com/sol-strategies/solana-validator-ha/internal/recording"
+	"github.com/stretchr/testify/require"
 )
 
 // newJSONRPCStub starts a JSON-RPC server answering each method with a fixed result. Methods
@@ -45,6 +46,11 @@ func newJSONRPCStub(t *testing.T, results map[string]any) string {
 func newTakeoverCandidate(t *testing.T, cfg *config.Config, selfIP string) *Manager {
 	t.Helper()
 	const peerIP = "185.0.0.2"
+	if cfg.Validator.RPCURL == "http://localhost:8899" {
+		cfg.Validator.RPCURL = newJSONRPCStub(t, map[string]any{
+			"getIdentity": map[string]any{"identity": cfg.Validator.Identities.PassivePubkey()},
+		})
+	}
 	cfg.Failover.Peers = map[string]config.Peer{"peer1": {IP: peerIP, Name: "peer1"}}
 	cfg.Failover.PollIntervalDuration = 10 * time.Millisecond // keeps the rank-1 delay short
 	manager := NewManager(NewManagerOptions{Cfg: cfg, GetPublicIPFunc: func() (string, error) { return selfIP, nil }})
@@ -115,13 +121,16 @@ func TestEnsureHAState_LocalAlpenglowGenesis(t *testing.T) {
 		{
 			name:             "migrated takes over",
 			localGenesisCert: map[string]any{"block": map[string]any{"slot": 5000}},
-			wantStatus:       "becoming_active",
+			wantStatus:       "command_failed",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rpcURL := newJSONRPCStub(t, map[string]any{"getAgGenesisCert": tt.localGenesisCert})
 			cfg := createTestConfig()
+			rpcURL := newJSONRPCStub(t, map[string]any{
+				"getAgGenesisCert": tt.localGenesisCert,
+				"getIdentity":      map[string]any{"identity": cfg.Validator.Identities.PassivePubkey()},
+			})
 			cfg.Cluster.Consensus.Mode = config.ConsensusModeAlpenglow
 			cfg.Cluster.RPCURLs = []string{rpcURL}
 			cfg.Validator.RPCURL = rpcURL
@@ -145,6 +154,53 @@ func TestEnsureHAState_LocalAlpenglowGenesis(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEnsureHAState_AlpenglowRequiresConfiguredPassiveIdentity(t *testing.T) {
+	cfg := createTestConfig()
+	cfg.Cluster.Consensus.Mode = config.ConsensusModeAlpenglow
+	cfg.Validator.RPCURL = newJSONRPCStub(t, map[string]any{
+		"getAgGenesisCert": map[string]any{"block": map[string]any{"slot": 5000}},
+		"getIdentity":      map[string]any{"identity": "11111111111111111111111111111111"},
+	})
+	cfg.Cluster.RPCURLs = []string{cfg.Validator.RPCURL}
+	manager := newTakeoverCandidate(t, cfg, "185.0.0.1")
+
+	manager.ensureHAState()
+
+	require.Equal(t, "idle", manager.cache.GetState().FailoverStatus,
+		"matching Alpenglow genesis and healthy replay do not authorize an unrelated identity")
+}
+
+func TestEnsureHAState_AlpenglowRecordsActivationCommandFailure(t *testing.T) {
+	cfg := createTestConfig()
+	cfg.Cluster.Consensus.Mode = config.ConsensusModeAlpenglow
+	cfg.Validator.RPCURL = newJSONRPCStub(t, map[string]any{
+		"getAgGenesisCert": map[string]any{"block": map[string]any{"slot": 5000}},
+		"getIdentity":      map[string]any{"identity": cfg.Validator.Identities.PassivePubkey()},
+	})
+	cfg.Cluster.RPCURLs = []string{cfg.Validator.RPCURL}
+	cfg.Failover.DryRun = false
+	cfg.Failover.Active = config.Role{
+		Name: "active", Command: "/bin/sh",
+		Args: []string{"-c", "echo 'fresh consensus proof unavailable; staying passive' >&2; exit 1"},
+	}
+	dir := enableRecording(cfg, t)
+	manager := newTakeoverCandidate(t, cfg, "185.0.0.1")
+
+	manager.ensureHAState()
+
+	require.Equal(t, "activation_failed", waitForRecordingOutcome(t, dir))
+	paths, err := filepath.Glob(filepath.Join(dir, "*-recording.json"))
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+	raw, err := os.ReadFile(paths[0])
+	require.NoError(t, err)
+	var event recording.FailoverEvent
+	require.NoError(t, json.Unmarshal(raw, &event))
+	require.Equal(t, "unknown", event.Outcome.ToNode)
+	require.Contains(t, event.Outcome.Error, "fresh consensus proof unavailable")
+	require.True(t, manager.localState.IsSelfPassive())
 }
 
 func TestEnsureHAState_PostDelayVeto(t *testing.T) {
@@ -177,11 +233,11 @@ func TestEnsureHAState_PostDelayVeto(t *testing.T) {
 			name:                  "streak with the active missing from gossip is never vetoed",
 			veto:                  gossip.VetoClusterStalled,
 			streakHasGossipAbsent: true,
-			wantStatus:            "becoming_active",
+			wantStatus:            "command_failed",
 		},
 		{
 			name:       "vote-only streak without a veto takes over",
-			wantStatus: "becoming_active",
+			wantStatus: "command_failed",
 		},
 	}
 	for _, tt := range tests {
@@ -210,50 +266,16 @@ func TestEnsureHAState_PostDelayVeto(t *testing.T) {
 	}
 }
 
-func TestEnsureHAState_PostDelayRefreshRPCError(t *testing.T) {
-	tests := []struct {
-		name        string
-		selfIP      string
-		wantStatus  string
-		wantOutcome string
-	}{
-		{
-			name:        "rank 1 aborts when the re-check cannot reach the cluster",
-			selfIP:      "185.0.0.3",
-			wantStatus:  "idle",
-			wantOutcome: "aborted_revalidation_failed",
-		},
-		{
-			// rank 0 does no re-check, so there is nothing to have failed
-			name:       "rank 0 takes over",
-			selfIP:     "185.0.0.1",
-			wantStatus: "becoming_active",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := createTestConfig()
-			// only record when the outcome is checked, so no write outlives the test
-			var dir string
-			if tt.wantOutcome != "" {
-				dir = enableRecording(cfg, t)
-			}
-			manager := newTakeoverCandidate(t, cfg, tt.selfIP)
+// Actual failures after the rank delay are exercised with HTTP in revalidation_test.go.
+// An error already present at the initial observation must block every rank.
+func TestEnsureHAState_InitialRPCFailureBlocksEveryRank(t *testing.T) {
+	for _, selfIP := range []string{"185.0.0.3", "185.0.0.1"} {
+		t.Run(selfIP, func(t *testing.T) {
+			manager := newTakeoverCandidate(t, createTestConfig(), selfIP)
 			manager.gossipState.SetVoteEvidenceForTest(gossip.LeaderlessReasonVoteLag, "", false)
-			// Refresh is a no-op in these tests, so the flag stands for the post-delay refresh
 			manager.gossipState.SetLastRefreshHadRPCErrorForTest(true)
-
 			manager.ensureHAState()
-
-			if got := manager.cache.GetState().FailoverStatus; got != tt.wantStatus {
-				t.Errorf("FailoverStatus = %q, want %q", got, tt.wantStatus)
-			}
-			if tt.wantOutcome == "" {
-				return
-			}
-			if got := waitForRecordingOutcome(t, dir); got != tt.wantOutcome {
-				t.Errorf("recording outcome = %q, want %q", got, tt.wantOutcome)
-			}
+			require.Equal(t, "idle", manager.cache.GetState().FailoverStatus)
 		})
 	}
 }
@@ -298,7 +320,10 @@ func TestEnsureHAState_RechecksLocalGenesisBeforePromotion(t *testing.T) {
 			cfg.Cluster.Consensus.Mode = config.ConsensusModeAuto
 			cfg.Cluster.RPCURLs = []string{cluster.URL}
 			cfg.Cluster.RPCTimeoutDuration = time.Second
-			cfg.Validator.RPCURL = newJSONRPCStub(t, map[string]any{"getAgGenesisCert": nil}) // not migrated
+			cfg.Validator.RPCURL = newJSONRPCStub(t, map[string]any{
+				"getAgGenesisCert": nil, // not migrated
+				"getIdentity":      map[string]any{"identity": cfg.Validator.Identities.PassivePubkey()},
+			})
 			dir := enableRecording(cfg, t)
 			manager := newTakeoverCandidate(t, cfg, tt.selfIP)
 

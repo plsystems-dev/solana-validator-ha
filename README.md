@@ -26,9 +26,12 @@ Each peer runs `solana-validator-ha` independently. It monitors the Solana gossi
 A node will only become active in a failover if:
 
 1. It appears in gossip (the validator process is running and reachable on the network);
-2. Its local RPC reports healthy;
-3. It has been continuously healthy for at least `failover.self_healthy.minimum_duration` (guards against startup health flaps); and
-4. Once the cluster runs Alpenglow, it reports the same Alpenglow genesis as the cluster (see [Alpenglow](#alpenglow)).
+2. Its local RPC reports healthy, and both its processed and finalized slots are within `failover.self_healthy.max_slot_distance` of independent cluster RPCs;
+3. It has been continuously healthy for at least `failover.self_healthy.minimum_duration` (guards against startup health flaps);
+4. Its live identity exactly matches the configured passive identity; and
+5. Once the cluster runs Alpenglow, it reports the same Alpenglow genesis as the cluster (see [Alpenglow](#alpenglow)).
+
+These checks establish candidacy only. Gossip absence, slot agreement and priority are not fencing. The role command must enforce the deployment's fencing and client-specific vote-history policy. An unreachable peer is not proof that its validator stopped.
 
 To make this work, two (‼️**VERY**‼️) important user-supplied commands are required:
 
@@ -299,6 +302,12 @@ failover:
   # Guards against startup health flaps: a validator that briefly reports healthy during
   # startup before falling behind and going unhealthy again.
   self_healthy:
+
+    # required: false | default: 32
+    # Maximum absolute difference from independent cluster RPCs, checked at both
+    # processed and finalized commitment. Local getHealth may say "ok" during
+    # a replay backlog. Cluster RPC failure makes the readiness check fail.
+    max_slot_distance: 32
 
     # required: false | default: 30s
     # How long the local validator RPC must continuously report healthy before this
@@ -781,3 +790,37 @@ The application exposes Prometheus metrics on the configured port (default: 9090
 ## License
 
 This project is licensed under the MIT License - see the LICENSE file for details.
+
+### Local HA safety repair (0.1.27-pl.2)
+
+The observer preserves a local active identity when gossip is missing, votes lag, or
+RPC calls fail. A ready destination must fence the old signer through the configured
+root helper before promoting. `failover.reconcile` optionally runs an authenticated
+state check for every local runtime state, including stopped/unreachable nodes.
+The helper may restore a persisted passive-restart intent and arbitrate ownership
+only when it confirms a locally active signer. Failed reconciliation does not change identity. It uses the existing role
+command format; its default interval is `failover.reconcile_interval_duration: 15s`.
+
+`failover.command_timeout_duration` defaults to `2m` for the complete role command and
+its hooks. Linux commands run in their own process group; cancellation kills that
+group. A timeout or incomplete child cleanup is an error with an unconfirmed identity
+outcome. Native requests already accepted by a validator cannot be cancelled by
+killing their client: the configured helper must verify and reconcile actual state.
+
+Pin `validator.vote_account_pubkey` when the cluster shares a specific vote account.
+Each vote observation validates its node identity. Epoch or account-state changes
+invalidate the membership/ineffective-failover caches. Two unsuccessful hosts trigger
+a five-minute retry pause, not a permanent conclusion that the account is broken.
+Actual shared-account faults (missing account, wrong owner/identity, no current epoch
+authorized voter, or zero lamports) are reported separately. No VAT reserve is guessed.
+
+RPC endpoints are selected per method. Unsupported methods are probed again after
+five minutes; transport/access failures respect `cluster.rpc_url_cooldown_duration`
+without repeatedly hammering cooling providers. A capable successful endpoint is
+preferred. RPC credentials in URLs are removed from logs, errors and recordings.
+
+`/health` returns 503 before the first completed decision loop, during a command,
+after a failed command, or when cluster/local observations are unavailable or stale.
+Prometheus exports decision-loop and observation timestamps and command progress;
+old failover-status label series are removed. This endpoint describes HA readiness,
+not validator health or an instruction to restart a voting process.

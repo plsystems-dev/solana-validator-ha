@@ -69,6 +69,7 @@ type Manager struct {
 	// not answer, i.e. the validator was stopped. It stops the passive command from being re-run
 	// on every poll until the local RPC answers again.
 	demotedWithLocalRPCDown bool
+	lastReconciledAt        time.Time
 }
 
 // Recording outcomes of this node running the passive command.
@@ -149,7 +150,7 @@ func (m *Manager) Run() error {
 	defer m.finishRecording("interrupted", "unknown", "unknown")
 
 	// start metrics server
-	go m.startMetricsServer()
+	m.startMetricsServer()
 
 	// start self health tracker goroutine - runs independently of the main HA monitor loop
 	// so that the healthy streak timer is not affected by gossip refresh latency
@@ -203,8 +204,8 @@ func (m *Manager) initialize() error {
 	m.logger.Info("initializing",
 		"version", m.version,
 		"public_ip", publicIP,
-		"cluster_rpc_urls", m.cfg.Cluster.RPCURLs,
-		"validator_rpc_url", m.cfg.Validator.RPCURL,
+		"cluster_rpc_urls", logging.RedactURLs(m.cfg.Cluster.RPCURLs),
+		"validator_rpc_url", logging.Redact(m.cfg.Validator.RPCURL),
 		"active_pubkey", m.cfg.Validator.Identities.ActivePubkey(),
 		"passive_pubkey", m.cfg.Validator.Identities.PassivePubkey(),
 		"peers", m.cfg.Failover.Peers.String(),
@@ -222,8 +223,10 @@ func (m *Manager) initialize() error {
 	// create gossip state
 	m.logger.Debug("creating gossip state")
 	m.gossipState = gossip.NewState(gossip.Options{
+		Ctx:                            m.ctx,
 		ClusterRPC:                     clusterRPC,
 		ActivePubkey:                   m.cfg.Validator.Identities.ActivePubkey(),
+		VoteAccountPubkey:              m.cfg.Validator.VoteAccountPubkey,
 		ConfigPeers:                    m.cfg.Failover.Peers,
 		DelinquentSlotDistanceOverride: m.cfg.Failover.DelinquentSlotDistanceOverride,
 		SelfIP:                         m.peerSelf.IP,
@@ -234,7 +237,7 @@ func (m *Manager) initialize() error {
 	// the consensus detector and the isolation monitor get their own local RPC client, shared on
 	// the HA monitor goroutine, because the local state's client is used by the health tracker
 	// goroutine
-	localRPC := rpc.NewClient(m.logPrefix, m.cfg.Validator.RPCURL)
+	localRPC := rpc.NewClient(m.logPrefix, m.cfg.Validator.RPCURL).WithCooldown(m.cfg.Cluster.RPCURLCooldownDuration)
 
 	// create consensus detector
 	m.logger.Debug("creating consensus detector", "mode", m.cfg.Cluster.Consensus.Mode)
@@ -251,11 +254,13 @@ func (m *Manager) initialize() error {
 	// create local state
 	m.logger.Debug("creating local state")
 	m.localState = local.NewState(local.Options{
-		RPC:          rpc.NewClient(m.logPrefix, m.cfg.Validator.RPCURL),
-		Cfg:          m.cfg.Failover.SelfHealthy,
-		ActivePubkey: m.cfg.Validator.Identities.ActivePubkey(),
-		Ctx:          m.ctx,
-		LogPrefix:    m.logPrefix,
+		RPC:           rpc.NewClient(m.logPrefix, m.cfg.Validator.RPCURL).WithCooldown(m.cfg.Cluster.RPCURLCooldownDuration),
+		ClusterRPC:    rpc.NewClient(m.logPrefix, m.cfg.Cluster.RPCURLs...).WithTimeout(m.cfg.Cluster.RPCTimeoutDuration).WithCooldown(m.cfg.Cluster.RPCURLCooldownDuration),
+		Cfg:           m.cfg.Failover.SelfHealthy,
+		ActivePubkey:  m.cfg.Validator.Identities.ActivePubkey(),
+		PassivePubkey: m.cfg.Validator.Identities.PassivePubkey(),
+		Ctx:           m.ctx,
+		LogPrefix:     m.logPrefix,
 	})
 
 	// initialize gossip sample ring buffer (always, regardless of recording setting)
@@ -291,6 +296,7 @@ func (m *Manager) getPublicIP() (string, error) {
 
 // startMetricsServer starts the Prometheus metrics server
 func (m *Manager) startMetricsServer() {
+	ctx := m.ctx
 	// Start the Prometheus metrics server
 	go func() {
 		if err := m.metrics.StartServer(m.cfg.Prometheus.Port); err != nil && err != http.ErrServerClosed {
@@ -301,17 +307,16 @@ func (m *Manager) startMetricsServer() {
 	// Start health check server on a different port
 	go func() {
 		mux := http.NewServeMux()
-		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-			w.Write([]byte("healthy"))
-		})
+		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) { m.writeHealth(w, ctx, time.Now()) })
 
 		port := strconv.Itoa(m.cfg.Prometheus.HealthCheckPort)
 		healthServer := &http.Server{
-			Addr:    ":" + port,
-			Handler: mux,
+			Addr:              ":" + port,
+			Handler:           mux,
+			ReadHeaderTimeout: 5 * time.Second,
 		}
 
+		go func() { <-ctx.Done(); _ = healthServer.Close() }()
 		m.logger.Debug("starting health check server", "port", port)
 
 		if err := healthServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -593,6 +598,7 @@ func (m *Manager) observeRecording(sample recording.GossipSample, undeclaredActi
 
 // ensureHAState implements basic HA logic
 func (m *Manager) ensureHAState() {
+	defer func() { m.cache.CompleteLoop(); m.metrics.RefreshMetrics() }()
 	m.logger.Debug("ensuring HA")
 
 	// refresh consensus phase, then gossip state judged by that phase's rules
@@ -609,6 +615,24 @@ func (m *Manager) ensureHAState() {
 	m.observeRecording(sample, undeclaredActive)
 	m.observeAlpenglowEvidence(sample)
 
+	// Reconcile durable restart intent even while the validator is passive,
+	// stopped or unreachable. The root helper alone decides which intents are
+	// authorized; unavailable observations never invent permission to change role.
+	m.reconcileOwnership()
+	// A gossip omission or lagging shared vote account does not prove a ready
+	// destination. Only the authenticated peer helper may revoke local ownership.
+	if m.cache.GetState().RuntimePubkey == m.cfg.Validator.Identities.ActivePubkey() {
+		if m.demoteIfIsolated() {
+			return
+		}
+		if m.isSelfNotVotingActive() {
+			m.finishRecording(outcomeNotVotingRetainedActive, m.cfg.Validator.Name, m.cfg.Validator.Name)
+		} else if m.isSelfNotInGossip() {
+			m.finishRecording("last_node_standing_retained_active", m.cfg.Validator.Name, m.cfg.Validator.Name)
+		}
+		return
+	}
+
 	// do nothing except warn if a config-undeclared active peer is found, this prevents false positive failovers
 	// and prompts users to declare these so that the anti-race condition logic (based on IPs) can continue to work as intended
 	if undeclaredActive {
@@ -622,6 +646,13 @@ func (m *Manager) ensureHAState() {
 	}
 
 	if m.demoteIfIsolated() {
+		return
+	}
+	if m.gossipState.LastRefreshHadRPCError() {
+		// Failed observation is not evidence that a validator disappeared.
+		// Preserve either role and refuse takeover. Explicit isolation detection
+		// above separately requires a stalled local slot as well as RPC loss.
+		m.logger.Warn("cluster RPC observation failed - preserving current identity and refusing takeover")
 		return
 	}
 
@@ -666,57 +697,9 @@ func (m *Manager) ensureHAState() {
 		fromNode = "unknown"
 	}
 
-	// we hold the active identity in gossip but our votes are not landing - hand over if a peer can
-	// take over. Without this check we would be judged by the not-in-gossip rules below, since a
-	// not-voting active is left out of the peer states.
-	if m.isSelfNotVotingActive() {
-		if m.alreadyDemotedWithLocalRPCDown() {
-			m.logger.Debug("already demoted and the local validator is still not answering RPC - not re-running the passive command")
-			return
-		}
-		if !m.gossipState.HasPeers(m.peerSelf.IP) {
-			m.logger.Warn("our votes are not landing but no peer is visible to take over - staying active")
-			if m.activeRecorder != nil {
-				m.activeRecorder.AddEvent(outcomeNotVotingRetainedActive, "peers_visible=false")
-				m.finishRecording(outcomeNotVotingRetainedActive, fromNode, m.cfg.Validator.Name)
-			}
-			return
-		}
-		m.logger.Error("our votes are not landing and a peer is visible - ensuring we are passive so a peer can take over")
-		m.finishRecording(m.ensurePassive(), fromNode, "unknown")
-		return
-	}
-
-	// if we don't see ourselves in gossip - evaluate whether to become passive
-	if m.isSelfNotInGossip() {
-		if m.alreadyDemotedWithLocalRPCDown() {
-			m.logger.Debug("already demoted and the local validator is still not answering RPC - not re-running the passive command")
-			return
-		}
-
-		// If RPC failed, we likely have network connectivity issues - become passive
-		if m.gossipState.LastRefreshHadRPCError() {
-			m.logger.Error("we do not appear in gossip due to RPC error (possible network connectivity issue) - ensuring we are passive")
-			m.finishRecording(m.ensurePassive(), fromNode, "unknown")
-			return
-		}
-
-		// RPC succeeded but we're not in the results
-		// Check if there are other peers visible that could take over
-		if !m.gossipState.HasPeers(m.peerSelf.IP) {
-			// No other peers visible either - we might be the last node standing
-			// Don't call ensurePassive to avoid taking the entire cluster offline
-			m.logger.Warn("we do not appear in gossip and no other peers are visible (but RPC is working) - skipping ensurePassive to avoid taking entire cluster offline")
-			if m.activeRecorder != nil {
-				m.activeRecorder.AddEvent("last_node_standing_retained_active", "rpc_ok=true peers_visible=false")
-				m.finishRecording("last_node_standing_retained_active", fromNode, m.cfg.Validator.Name)
-			}
-			return
-		}
-
-		// Other peers are visible and could take over - safe to become passive
-		m.logger.Error("we do not appear in gossip but other peers are visible - ensuring we are passive so a peer can take over")
-		m.finishRecording(m.ensurePassive(), fromNode, "unknown")
+	// A passive candidate must be present in the current gossip observation.
+	// Missing gossip never authorizes this observer to stop or demote a validator.
+	if m.isSelfNotInGossip() || m.isSelfNotVotingActive() {
 		return
 	}
 	m.logger.Debug("we are in gossip", "pubkey", m.selfGossipPubkey(), "public_ip", m.peerSelf.IP)
@@ -745,6 +728,10 @@ func (m *Manager) ensureHAState() {
 			m.activeRecorder.AddEvent("already_active", "")
 			m.finishRecording("already_active", fromNode, m.cfg.Validator.Name)
 		}
+		return
+	}
+	if !m.localState.IsSelfPassive() {
+		m.logger.Error("local identity is not the configured passive identity - refusing promotion")
 		return
 	}
 
@@ -793,8 +780,8 @@ func (m *Manager) ensureHAState() {
 			m.checkpointRecording()
 		}
 
-		// a failed re-validation keeps the pre-delay leaderless count and clears any veto, so the
-		// checks below would pass without having seen the cluster - abort and retry on the next poll
+		// A failed re-validation cannot authorize takeover. Abort and collect
+		// fresh leaderless evidence after the observer recovers.
 		if m.gossipState.LastRefreshHadRPCError() {
 			m.logger.Error("failed to re-check gossip after the takeover delay - aborting takeover")
 			if m.activeRecorder != nil {
@@ -870,15 +857,18 @@ func (m *Manager) ensureHAState() {
 		m.checkpointRecording()
 	}
 	ensureActiveStart := time.Now()
-	m.ensureActive()
+	activationErr := m.ensureActive()
 	if m.activeRecorder != nil {
 		duration := time.Since(ensureActiveStart).Round(time.Millisecond)
-		if m.localState.IsSelfActive() {
+		if activationErr == nil {
 			m.activeRecorder.AddEvent("confirmed_active", fmt.Sprintf("duration=%s", duration))
 			m.finishRecording("became_active", fromNode, m.cfg.Validator.Name)
 		} else {
-			m.activeRecorder.AddEvent("ensure_active_failed", fmt.Sprintf("duration=%s", duration))
-			m.finishRecording("promotion_failed", fromNode, m.cfg.Validator.Name)
+			m.activeRecorder.AddEvent("ensure_active_failed", fmt.Sprintf("duration=%s error=%s", duration, activationErr))
+			m.activeRecorder.FinishAsync(m.recordingOutputDir, recording.Outcome{
+				Result: "activation_failed", FromNode: fromNode, ToNode: "unknown", Error: activationErr.Error(),
+			}, m.recordingError)
+			m.activeRecorder = nil
 		}
 	}
 }
@@ -1009,6 +999,11 @@ func (m *Manager) alreadyDemotedWithLocalRPCDown() bool {
 // It returns the recording outcome: outcomeDemotedPassive, outcomeDemotedValidatorDown or
 // outcomeDemotionFailed.
 func (m *Manager) ensurePassive() (outcome string) {
+	ctx, cancel := m.commandContext()
+	defer cancel()
+	m.cache.StartCommand(constants.StatusBecomingPassive)
+	m.metrics.RefreshMetrics()
+	defer func() { m.cache.FinishCommand(outcome == outcomeDemotionFailed); m.metrics.RefreshMetrics() }()
 	var err error
 	passivePubkey := m.cfg.Validator.Identities.PassivePubkey()
 	m.logger.Info("becoming passive", "pubkey", passivePubkey)
@@ -1030,6 +1025,7 @@ func (m *Manager) ensurePassive() (outcome string) {
 		}
 		m.logger.Debug("running pre-passive hooks")
 		err = m.cfg.Failover.Passive.Hooks.RunPre(config.HooksRunOptions{
+			Context:      ctx,
 			DryRun:       m.cfg.Failover.DryRun,
 			LoggerPrefix: m.logPrefix,
 			LoggerArgs: []any{
@@ -1051,6 +1047,7 @@ func (m *Manager) ensurePassive() (outcome string) {
 		m.checkpointRecording()
 	}
 	err = m.cfg.Failover.Passive.RunCommand(config.RoleCommandRunOptions{
+		Context:      ctx,
 		DryRun:       m.cfg.Failover.DryRun,
 		LoggerPrefix: m.logPrefix,
 		LoggerArgs: []any{
@@ -1072,6 +1069,7 @@ func (m *Manager) ensurePassive() (outcome string) {
 			m.activeRecorder.AddEvent("post_passive_hooks_start", fmt.Sprintf("count=%d", len(m.cfg.Failover.Passive.Hooks.Post)))
 		}
 		m.cfg.Failover.Passive.Hooks.RunPost(config.HooksRunOptions{
+			Context:      ctx,
 			DryRun:       m.cfg.Failover.DryRun,
 			LoggerPrefix: m.logPrefix,
 			LoggerArgs: []any{
@@ -1082,7 +1080,11 @@ func (m *Manager) ensurePassive() (outcome string) {
 	}
 
 	// check to ensure the call to the failover.passive.command was successful
-	identity, identityErr := m.localState.SelfIdentity()
+	if ctx.Err() != nil {
+		m.logger.Error("passive transition deadline expired; identity outcome unconfirmed", "error", ctx.Err())
+		return outcomeDemotionFailed
+	}
+	identity, identityErr := m.localState.SelfIdentityContext(ctx)
 	if identityErr != nil {
 		// The passive command succeeded, so a local RPC that does not answer means the validator
 		// is stopped or restarting, not that it is still active.
@@ -1096,9 +1098,10 @@ func (m *Manager) ensurePassive() (outcome string) {
 		m.demotedWithLocalRPCDown = true
 		return outcomeDemotedValidatorDown
 	}
-	if identity == m.cfg.Validator.Identities.ActivePubkey() {
-		m.logger.Error("passive command succeeded but local rpc still reports the active identity - check failover.passive.command",
+	if identity != passivePubkey {
+		m.logger.Error("passive command succeeded but local rpc does not report the configured passive identity - check failover.passive.command",
 			"passive_pubkey", passivePubkey,
+			"actual_pubkey", identity,
 		)
 		if m.activeRecorder != nil {
 			m.activeRecorder.AddEvent("passive_identity_unconfirmed", fmt.Sprintf("expected=%s", passivePubkey))
@@ -1112,22 +1115,7 @@ func (m *Manager) ensurePassive() (outcome string) {
 		m.checkpointRecording()
 	}
 
-	// refresh gossip state to warn if we are in gossip but not passive
-	m.gossipState.Refresh()
-
-	// if we are not in gossip, warn - we may be starting up or dropped from the network
-	if m.isSelfNotInGossip() {
-		m.logger.Warn("we are not in gossip after becoming passive", "passive_pubkey", passivePubkey)
-		return outcomeDemotedPassive
-	}
-
-	// if we are in gossip but not passive, show error - failover.passive.command has likely fucked up
-	if !m.localState.IsSelfPassive() {
-		m.logger.Error("we are in gossip but not passive - this should not happen check failover.passive.command logic", "passive_pubkey", passivePubkey)
-		return outcomeDemotionFailed
-	}
-
-	// we are passive by local rpc and in gossip
+	// Local identity verification completes the bounded transition.
 	m.logger.Info("we are confirmed to be passive", "passive_pubkey", passivePubkey)
 	return outcomeDemotedPassive
 }
@@ -1135,7 +1123,12 @@ func (m *Manager) ensurePassive() (outcome string) {
 // ensureActive makes the node active - this should be idempotent in setting the  active role
 // safest thing would be to to ensure validator service alywas starts with passive identity
 // and the failover.passive.command simply retsarts the validator service
-func (m *Manager) ensureActive() {
+func (m *Manager) ensureActive() (resultErr error) {
+	ctx, cancel := m.commandContext()
+	defer cancel()
+	m.cache.StartCommand(constants.StatusBecomingActive)
+	m.metrics.RefreshMetrics()
+	defer func() { m.cache.FinishCommand(resultErr != nil); m.metrics.RefreshMetrics() }()
 	var err error
 	activePubkey := m.cfg.Validator.Identities.ActivePubkey()
 	m.logger.Info("becoming active", "pubkey", activePubkey)
@@ -1153,6 +1146,7 @@ func (m *Manager) ensureActive() {
 		}
 		m.logger.Debug("running pre-active hooks")
 		err = m.cfg.Failover.Active.Hooks.RunPre(config.HooksRunOptions{
+			Context:      ctx,
 			DryRun:       m.cfg.Failover.DryRun,
 			LoggerPrefix: m.logPrefix,
 			LoggerArgs: []any{
@@ -1163,7 +1157,7 @@ func (m *Manager) ensureActive() {
 	}
 	if err != nil {
 		m.logger.Error("failed to run pre-active hooks", "error", err)
-		return
+		return fmt.Errorf("pre-active hooks: %w", err)
 	}
 
 	// run active command
@@ -1174,6 +1168,7 @@ func (m *Manager) ensureActive() {
 		m.checkpointRecording()
 	}
 	err = m.cfg.Failover.Active.RunCommand(config.RoleCommandRunOptions{
+		Context:      ctx,
 		DryRun:       m.cfg.Failover.DryRun,
 		LoggerPrefix: m.logPrefix,
 		LoggerArgs: []any{
@@ -1184,7 +1179,7 @@ func (m *Manager) ensureActive() {
 	m.recordStep("active_command_complete", commandStarted, err)
 	if err != nil {
 		m.logger.Warn("failed to run active command", "error", err)
-		return
+		return fmt.Errorf("active command: %w", err)
 	}
 
 	// run post hooks
@@ -1195,6 +1190,7 @@ func (m *Manager) ensureActive() {
 			m.activeRecorder.AddEvent("post_active_hooks_start", fmt.Sprintf("count=%d", len(m.cfg.Failover.Active.Hooks.Post)))
 		}
 		m.cfg.Failover.Active.Hooks.RunPost(config.HooksRunOptions{
+			Context:      ctx,
 			DryRun:       m.cfg.Failover.DryRun,
 			LoggerPrefix: m.logPrefix,
 			LoggerArgs: []any{
@@ -1205,14 +1201,18 @@ func (m *Manager) ensureActive() {
 	}
 
 	// check to ensure the call to the failover.active.command was successful
-	if !m.localState.IsSelfActive() {
+	if ctx.Err() != nil {
+		return fmt.Errorf("active transition deadline expired; identity outcome unconfirmed: %w", ctx.Err())
+	}
+	identity, identityErr := m.localState.SelfIdentityContext(ctx)
+	if identityErr != nil || identity != activePubkey {
 		m.logger.Error("this node is not active as reported by local rpc - unable to become active in failover",
 			"active_pubkey", activePubkey,
 		)
 		if m.activeRecorder != nil {
 			m.activeRecorder.AddEvent("active_identity_unconfirmed", fmt.Sprintf("expected=%s", activePubkey))
 		}
-		return
+		return fmt.Errorf("local RPC did not confirm active identity %s", activePubkey)
 	}
 
 	m.logger.Info("we are confirmed to be active", "active_pubkey", activePubkey)
@@ -1220,6 +1220,7 @@ func (m *Manager) ensureActive() {
 		m.activeRecorder.AddEvent("active_identity_confirmed", fmt.Sprintf("pubkey=%s", activePubkey))
 		m.checkpointRecording()
 	}
+	return nil
 }
 
 // startHealthyTracker starts a goroutine that samples the local validator health on its own
@@ -1231,11 +1232,12 @@ func (m *Manager) startHealthyTracker() {
 		"minimum_healthy_duration", m.cfg.Failover.SelfHealthy.MinimumDuration,
 	)
 	ticker := time.NewTicker(m.cfg.Failover.SelfHealthy.PollIntervalDuration)
+	ctx := m.ctx // bind this tracker to the run that started it
 	go func() {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-m.ctx.Done():
+			case <-ctx.Done():
 				return
 			case <-ticker.C:
 				m.localState.SampleSelf()
@@ -1279,7 +1281,7 @@ func (m *Manager) refreshMetrics() {
 	runtimePubkey, identityErr := m.localState.SelfIdentity()
 	if identityErr == nil && runtimePubkey == m.cfg.Validator.Identities.ActivePubkey() {
 		role = constants.RoleNameActive
-	} else if identityErr == nil && runtimePubkey != "" {
+	} else if identityErr == nil && runtimePubkey == m.cfg.Validator.Identities.PassivePubkey() {
 		role = constants.RoleNamePassive
 	} else {
 		role = constants.RoleNameUnknown
@@ -1291,12 +1293,18 @@ func (m *Manager) refreshMetrics() {
 		status = constants.StatusUnhealthy
 	}
 
+	m.cache.Observe(identityErr == nil && !m.gossipState.LastRefreshHadRPCError() && m.gossipState.AlpenglowVerdict() != gossip.VerdictUnknown)
+
 	// Get peer count and self in gossip status
 	peerCount := len(m.gossipState.GetPeerStates())
 	selfInGossip := m.isSelfInGossip()
 
 	// Update cache with current state
 	view := m.detector.View()
+	failoverStatus := m.cache.GetState().FailoverStatus
+	if failoverStatus == "" {
+		failoverStatus = constants.StatusIdle
+	}
 	state := cache.State{
 		ValidatorName:        m.cfg.Validator.Name,
 		PublicIP:             m.peerSelf.IP,
@@ -1305,7 +1313,7 @@ func (m *Manager) refreshMetrics() {
 		Status:               status,
 		PeerCount:            peerCount,
 		SelfInGossip:         selfInGossip,
-		FailoverStatus:       constants.StatusIdle,
+		FailoverStatus:       failoverStatus,
 		ConsensusPhase:       view.Phase.String(),
 		AlpenglowGenesisSlot: view.GenesisSlot,
 	}

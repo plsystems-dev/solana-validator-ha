@@ -243,32 +243,21 @@ func TestPeerState_LastSeenAtString(t *testing.T) {
 }
 
 func TestRefresh_WithRPCError(t *testing.T) {
-	// Test that Refresh handles RPC errors gracefully
-	// We'll use a real RPC client but with an invalid URL to simulate failure
-	invalidRPC := rpc.NewClient("test", "https://invalid-url-that-will-fail.com")
-
-	opts := Options{
-		ClusterRPC:   invalidRPC,
-		ActivePubkey: "test-active-pubkey",
-		SelfIP:       "192.168.1.1",
-		ConfigPeers: map[string]config.Peer{
-			"peer1": {IP: "192.168.1.2", Name: "peer1"},
-		},
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "provider blocked", http.StatusForbidden)
+	}))
+	defer server.Close()
+	state := NewState(Options{ClusterRPC: rpc.NewClient("test", server.URL), ActivePubkey: "test-active-pubkey"})
+	state.LeaderlessSamplesCount = 5
+	state.streakHasGossipAbsent = true
+	state.peerStatesByName = map[string]PeerState{"peer1": {IP: "192.168.1.2"}}
+	for range 3 {
+		state.Refresh()
+		assert.True(t, state.LastRefreshHadRPCError())
+		assert.Empty(t, state.GetPeerStates())
+		assert.Equal(t, 0, state.LeaderlessSamplesCount)
+		assert.False(t, state.streakHasGossipAbsent)
 	}
-
-	state := NewState(opts)
-
-	// Initially populate with some data
-	state.peerStatesByName = map[string]PeerState{
-		"peer1": {IP: "192.168.1.2", Pubkey: "pubkey1", LastSeenAtUTC: time.Now().UTC(), LastSeenActive: false},
-	}
-
-	// Refresh should clear the state due to RPC error
-	state.Refresh()
-
-	// Verify the state was cleared
-	assert.False(t, state.PeerStatesRefreshedAt.IsZero())
-	assert.Empty(t, state.GetPeerStates())
 }
 
 func TestLastRefreshHadRPCError(t *testing.T) {
@@ -611,6 +600,9 @@ const (
 // newGossipMockRPCServer creates a mock Solana JSON-RPC HTTP server for gossip state tests.
 // responses maps method names (e.g. "getClusterNodes") to their result values.
 func newGossipMockRPCServer(t *testing.T, responses map[string]interface{}) *httptest.Server {
+	if _, ok := responses["getEpochInfo"]; !ok {
+		responses["getEpochInfo"] = map[string]interface{}{"epoch": 100}
+	}
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

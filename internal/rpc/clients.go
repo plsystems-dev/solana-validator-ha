@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/log"
@@ -22,24 +23,25 @@ import (
 // defaultTimeout is the default per-call RPC timeout.
 const defaultTimeout = 5 * time.Second
 
-// defaultURLCooldown is the default duration a URL that returned a permanent HTTP error
-// (403/429/503) or failed at the transport level (timeout, refused connection, DNS failure) is
-// deprioritised before being retried again.
+// defaultURLCooldown is the retry delay after a transport or 403/429/503 failure.
 const defaultURLCooldown = 60 * time.Second
 
 // Client represents an RPC client that can handle multiple URLs
 type Client struct {
+	mu sync.Mutex
 	// urls is a slice of URLs for load balancing
 	urls []string
 	// clients is a map of RPC clients, keyed by the rpc URL
 	clients map[string]*rpc.Client
-	// lastSuccessfulURL tracks the last URL that succeeded to avoid it for throttling protection
+	// lastSuccessfulURL retains the most recently successful endpoint for diagnostics.
 	lastSuccessfulURL string
 	// urlCooldowns tracks when rate-limited / access-forbidden / unreachable URLs may be retried again
-	urlCooldowns map[string]time.Time
-	timeout      time.Duration
-	urlCooldown  time.Duration
-	logger       *log.Logger
+	urlCooldowns      map[string]time.Time
+	methodUnsupported map[string]map[string]time.Time
+	methodLastSuccess map[string]string
+	timeout           time.Duration
+	urlCooldown       time.Duration
+	logger            *log.Logger
 }
 
 // NewClient creates a new RPC client with one or more URLs
@@ -54,6 +56,8 @@ func NewClient(logPrefix string, urls ...string) *Client {
 		clients:           clients,
 		lastSuccessfulURL: "",
 		urlCooldowns:      make(map[string]time.Time),
+		methodUnsupported: make(map[string]map[string]time.Time),
+		methodLastSuccess: make(map[string]string),
 		timeout:           defaultTimeout,
 		urlCooldown:       defaultURLCooldown,
 	}
@@ -65,7 +69,7 @@ func (c *Client) WithTimeout(d time.Duration) *Client {
 	return c
 }
 
-// WithCooldown sets how long a throttled/forbidden URL is deprioritised and returns the client for chaining.
+// WithCooldown sets the retry delay after transport/access failures.
 func (c *Client) WithCooldown(d time.Duration) *Client {
 	c.urlCooldown = d
 	return c
@@ -84,68 +88,86 @@ type rpcOperation[T any] struct {
 	execute func(*rpc.Client, context.Context) (T, error)
 }
 
-// getURLsToTry returns URLs ordered for optimal reliability:
-//
-//  1. Active URLs (not lastSuccessfulURL, not in cooldown) — tried first to spread load
-//  2. lastSuccessfulURL (if not in cooldown) — known-good, used as fallback
-//  3. Cooling-down URLs (403/429/503, timeouts, connection errors) — tried last, after all healthy options are exhausted
-func (c *Client) getURLsToTry() []string {
-	if len(c.urls) <= 1 {
-		return c.urls
-	}
+// getURLsToTry retains the single-method test/API ordering. Actual requests use
+// per-method capability information: a provider can support votes but not gossip.
+func (c *Client) getURLsToTry() []string { return c.urlsForMethod("") }
 
+func (c *Client) urlsForMethod(method string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	now := time.Now()
-	activeURLs := make([]string, 0, len(c.urls))
-	coolingURLs := make([]string, 0)
-	lastSuccessfulInCooldown := false
-
-	for _, url := range c.urls {
-		inCooldown := c.urlCooldowns[url].After(now)
-		if url == c.lastSuccessfulURL {
-			lastSuccessfulInCooldown = inCooldown
-			continue // placed explicitly below
+	preferred := c.methodLastSuccess[method]
+	if method == "" {
+		preferred = c.lastSuccessfulURL
+	}
+	available := make([]string, 0, len(c.urls))
+	// Probe an expired capability/cooldown before the known-good provider once.
+	// Subsequent calls use the successful provider until the next retry deadline.
+	for _, u := range c.urls {
+		cooldown, wasCooling := c.urlCooldowns[u]
+		unsupported, wasUnsupported := c.methodUnsupported[method][u]
+		if cooldown.After(now) || unsupported.After(now) {
+			continue
 		}
-		if inCooldown {
-			coolingURLs = append(coolingURLs, url)
-		} else {
-			activeURLs = append(activeURLs, url)
+		if wasCooling || wasUnsupported {
+			available = append(available, u)
+			delete(c.urlCooldowns, u)
+			delete(c.methodUnsupported[method], u)
 		}
 	}
-
-	result := activeURLs
-	if c.lastSuccessfulURL != "" {
-		if lastSuccessfulInCooldown {
-			coolingURLs = append(coolingURLs, c.lastSuccessfulURL)
-		} else {
-			result = append(result, c.lastSuccessfulURL)
+	appendOnce := func(u string) {
+		if u != "" && !slices.Contains(available, u) && !c.urlCooldowns[u].After(now) && !c.methodUnsupported[method][u].After(now) {
+			available = append(available, u)
 		}
 	}
-	return append(result, coolingURLs...)
+	appendOnce(preferred)
+	for _, u := range c.urls {
+		appendOnce(u)
+	}
+	return available
 }
 
-// coolDown deprioritises url for the client's cooldown and warns once per cooldown window.
+// Unsupported methods are retried after five minutes, allowing a provider upgrade
+// to recover without restarting HA. The cooldown applies only to that operation.
+const unsupportedMethodCooldown = 5 * time.Minute
+
+func (c *Client) markUnsupported(url, method string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.methodUnsupported[method] == nil {
+		c.methodUnsupported[method] = make(map[string]time.Time)
+	}
+	c.methodUnsupported[method][url] = time.Now().Add(unsupportedMethodCooldown)
+}
+
+// coolDown suppresses requests until the retry deadline and logs once per window.
 func (c *Client) coolDown(url, method, msg string) {
 	now := time.Now()
+	c.mu.Lock()
 	alreadyCooling := c.urlCooldowns[url].After(now)
 	c.urlCooldowns[url] = now.Add(c.urlCooldown)
+	c.mu.Unlock()
 	if !alreadyCooling {
-		c.logger.Warn(msg, "method", method, "url", url, "cooldown", c.urlCooldown)
+		c.logger.Warn(msg, "method", method, "url", logging.Redact(url), "cooldown", c.urlCooldown)
 	}
 }
 
-// executeWithRetry executes an RPC method, trying URLs in throttling-optimized order
+// executeWithRetry tries capable, available providers in reliability order.
 func executeWithRetry[T any](c *Client, ctx context.Context, op rpcOperation[T]) (T, error) {
 	attemptedURLs := []string{}
 	errors := []error{}
 
-	// try each URL in order, with lastSuccessfulURL at the end for throttling protection
-	for _, url := range c.getURLsToTry() {
+	// Prefer known capable providers and periodically probe expired failures.
+	for _, url := range c.urlsForMethod(op.name) {
+		if ctx.Err() != nil {
+			return *new(T), ctx.Err()
+		}
 		client, exists := c.clients[url]
 		if !exists {
 			continue
 		}
 
-		attemptedURLs = append(attemptedURLs, url)
+		attemptedURLs = append(attemptedURLs, logging.Redact(url))
 
 		var result T
 		err := c.withTimeout(ctx, func(timeoutCtx context.Context) error {
@@ -158,24 +180,43 @@ func executeWithRetry[T any](c *Client, ctx context.Context, op rpcOperation[T])
 			// A caller-side cancellation or deadline says nothing about the endpoint.
 			if ctx.Err() == nil {
 				switch {
+				case allMethodNotFound([]error{err}):
+					c.markUnsupported(url, op.name)
 				case isPermanentHTTPError(err):
 					c.coolDown(url, op.name, "RPC endpoint rate-limited or access forbidden, cooling down")
 				case isTransportError(err):
 					c.coolDown(url, op.name, "RPC endpoint unreachable or timed out, cooling down")
 				}
 			}
-			c.logger.Debug("method call failed", "method", op.name, "error", err, "rpc_url", url)
-			errors = append(errors, err)
+			c.logger.Debug("method call failed", "method", op.name, "error", logging.RedactError(err), "rpc_url", logging.Redact(url))
+			errors = append(errors, logging.RedactError(err))
 			continue
 		}
 
 		// Success! Update the last successful URL
+		c.mu.Lock()
 		c.lastSuccessfulURL = url
+		c.methodLastSuccess[op.name] = url
+		c.mu.Unlock()
 		return result, nil
 	}
 
 	var zero T
-	if len(errors) > 0 && allMethodNotFound(errors) {
+	if len(errors) == 0 {
+		c.mu.Lock()
+		allUnsupported := len(c.urls) > 0
+		for _, u := range c.urls {
+			if !c.methodUnsupported[op.name][u].After(time.Now()) {
+				allUnsupported = false
+			}
+		}
+		c.mu.Unlock()
+		if allUnsupported {
+			return zero, fmt.Errorf("%s: %w (capability probe cooling down)", op.name, ErrMethodNotFound)
+		}
+		return zero, fmt.Errorf("%s: RPC endpoints cooling down; observation unavailable", op.name)
+	}
+	if allMethodNotFound(errors) {
 		return zero, fmt.Errorf("%s on %v: %w", op.name, attemptedURLs, ErrMethodNotFound)
 	}
 	return zero, fmt.Errorf("method call failed on all RPC endpoints method: %s, attempted_urls: %v, errors: %v", op.name, attemptedURLs, errors)
@@ -187,7 +228,11 @@ func (c *Client) GetVoteAccounts(ctx context.Context, opts *rpc.GetVoteAccountsO
 	return executeWithRetry(c, ctx, rpcOperation[*rpc.GetVoteAccountsResult]{
 		name: "GetVoteAccounts",
 		execute: func(client *rpc.Client, ctx context.Context) (*rpc.GetVoteAccountsResult, error) {
-			return client.GetVoteAccounts(ctx, opts)
+			result, err := client.GetVoteAccounts(ctx, opts)
+			if err == nil && result == nil {
+				err = fmt.Errorf("getVoteAccounts returned null")
+			}
+			return result, err
 		},
 	})
 }
@@ -200,6 +245,9 @@ func (c *Client) GetBalance(ctx context.Context, pubkey solana.PublicKey) (*rpc.
 			result, err := client.GetBalance(ctx, pubkey, rpc.CommitmentProcessed)
 			if err != nil {
 				return nil, err
+			}
+			if result == nil {
+				return nil, fmt.Errorf("getBalance returned null")
 			}
 			return result, nil
 		},
@@ -221,7 +269,16 @@ func (c *Client) GetClusterNodes(ctx context.Context) ([]*rpc.GetClusterNodesRes
 	return executeWithRetry(c, ctx, rpcOperation[[]*rpc.GetClusterNodesResult]{
 		name: "GetClusterNodes",
 		execute: func(client *rpc.Client, ctx context.Context) ([]*rpc.GetClusterNodesResult, error) {
-			return client.GetClusterNodes(ctx)
+			result, err := client.GetClusterNodes(ctx)
+			if err == nil && result == nil {
+				err = fmt.Errorf("getClusterNodes returned null")
+			}
+			for _, node := range result {
+				if node == nil {
+					return nil, fmt.Errorf("getClusterNodes returned a null entry")
+				}
+			}
+			return result, err
 		},
 	})
 }
@@ -231,7 +288,11 @@ func (c *Client) GetIdentity(ctx context.Context) (*rpc.GetIdentityResult, error
 	return executeWithRetry(c, ctx, rpcOperation[*rpc.GetIdentityResult]{
 		name: "GetIdentity",
 		execute: func(client *rpc.Client, ctx context.Context) (*rpc.GetIdentityResult, error) {
-			return client.GetIdentity(ctx)
+			result, err := client.GetIdentity(ctx)
+			if err == nil && result == nil {
+				err = fmt.Errorf("getIdentity returned null")
+			}
+			return result, err
 		},
 	})
 }
@@ -318,8 +379,14 @@ func (c *Client) GetFeatureStatus(ctx context.Context, feature solana.PublicKey)
 			if err != nil {
 				return FeatureStatus{}, err
 			}
+			if result == nil || result.Value == nil {
+				return FeatureStatus{}, fmt.Errorf("getAccountInfo returned null feature result")
+			}
 			if !result.Value.Owner.Equals(solana.FeatureProgramID) {
 				return FeatureStatus{}, nil
+			}
+			if result.Value.Data == nil {
+				return FeatureStatus{}, fmt.Errorf("getAccountInfo returned null feature data")
 			}
 			return decodeFeatureStatus(result.Value.Data.GetBinary())
 		},
@@ -352,9 +419,14 @@ func decodeFeatureStatus(data []byte) (FeatureStatus, error) {
 type VoteLag struct {
 	// Found is false when the node returned no vote account for the requested pubkey.
 	Found          bool
+	NodePubkey     solana.PublicKey
 	LastVote       uint64
 	ActivatedStake uint64
-	ProcessedSlot  uint64
+	// StakeUnavailable is true only for the binary-account fallback on an RPC
+	// that does not implement getVoteAccounts. Vote-account data does not encode
+	// delegated stake; zero must not be mistaken for a measured zero stake.
+	StakeUnavailable bool
+	ProcessedSlot    uint64
 }
 
 // Slots returns how many slots the last vote is behind the processed slot.
@@ -378,7 +450,13 @@ func (c *Client) GetVoteLag(ctx context.Context, votePubkey solana.PublicKey) (V
 				KeepUnstakedDelinquents: &keepUnstakedDelinquents,
 			})
 			if err != nil {
+				if voteAccountsUnsupported(err) {
+					return getBinaryVoteLag(ctx, client, votePubkey)
+				}
 				return VoteLag{}, err
+			}
+			if accounts == nil {
+				return VoteLag{}, fmt.Errorf("getVoteAccounts returned null")
 			}
 			// Read the slot after the vote accounts so it is never older than the bank lastVote came from.
 			processedSlot, err := client.GetSlot(ctx, rpc.CommitmentProcessed)
@@ -389,6 +467,7 @@ func (c *Client) GetVoteLag(ctx context.Context, votePubkey solana.PublicKey) (V
 			for _, account := range slices.Concat(accounts.Current, accounts.Delinquent) {
 				if account.VotePubkey.Equals(votePubkey) {
 					lag.Found = true
+					lag.NodePubkey = account.NodePubkey
 					lag.LastVote = account.LastVote
 					lag.ActivatedStake = account.ActivatedStake
 					break
@@ -430,6 +509,14 @@ func (c *Client) GetVoteAccountBLSPubkeys(ctx context.Context, votePubkeys []sol
 				result, err := client.GetMultipleAccountsWithOpts(ctx, batch, opts)
 				if err != nil {
 					return nil, err
+				}
+				if result == nil {
+					return nil, fmt.Errorf("getMultipleAccounts returned null")
+				}
+				for _, account := range result.Value {
+					if account != nil && account.Data == nil {
+						return nil, fmt.Errorf("getMultipleAccounts returned null account data")
+					}
 				}
 				if len(result.Value) != len(batch) {
 					return nil, fmt.Errorf("getMultipleAccounts returned %d accounts for %d pubkeys", len(result.Value), len(batch))
@@ -558,4 +645,17 @@ func extractErrorMessage(err error) string {
 
 	// Fall back to error string if we can't extract the message
 	return errStr
+}
+
+func (c *Client) GetEpoch(ctx context.Context) (uint64, error) {
+	return executeWithRetry(c, ctx, rpcOperation[uint64]{name: "GetEpochInfo", execute: func(client *rpc.Client, ctx context.Context) (uint64, error) {
+		result, err := client.GetEpochInfo(ctx, rpc.CommitmentProcessed)
+		if err != nil {
+			return 0, err
+		}
+		if result == nil {
+			return 0, fmt.Errorf("getEpochInfo returned null")
+		}
+		return result.Epoch, nil
+	}})
 }

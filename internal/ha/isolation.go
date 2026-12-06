@@ -12,9 +12,9 @@ import (
 // RPC provider is down. Both see cluster RPC calls fail, but only the isolated node also stops
 // receiving blocks, so its local processed slot, read over loopback, stops moving.
 //
-// An isolated node never reaches the leaderless threshold, because failed cluster RPC calls are
-// not counted as leaderless samples. Without this check it would stay staked until the network
-// returns, and then run alongside the peer that replaced it.
+// With isolation enabled, the manager bypasses the legacy RPC-error demotion path and relies
+// on this check. Without it an isolated node could stay staked until the network returns,
+// and then run alongside the peer that replaced it.
 // An isolationMonitor is not safe for concurrent use.
 type isolationMonitor struct {
 	localRPC *rpc.Client

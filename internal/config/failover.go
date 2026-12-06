@@ -9,6 +9,10 @@ import (
 
 // SelfHealthy represents configuration for tracking the local validator's health streak
 type SelfHealthy struct {
+	// MaxSlotDistance bounds the difference from independent cluster RPCs for
+	// both processed and finalized slots. Local getHealth alone is insufficient
+	// for clients that report healthy before completing catchup.
+	MaxSlotDistance uint64 `koanf:"max_slot_distance"`
 	// MinimumDuration is how long the local validator RPC must continuously report healthy
 	// before this node is eligible to become active in a failover
 	MinimumDuration time.Duration `koanf:"minimum_duration"`
@@ -23,6 +27,9 @@ type SelfHealthy struct {
 
 // Failover represents failover decision parameters
 type Failover struct {
+	CommandTimeoutDuration             time.Duration `koanf:"command_timeout_duration"`
+	ReconcileIntervalDuration          time.Duration `koanf:"reconcile_interval_duration"`
+	Reconcile                          Role          `koanf:"reconcile"`
 	DryRun                             bool          `koanf:"dry_run"`
 	PollIntervalDuration               time.Duration `koanf:"poll_interval_duration"`
 	LeaderlessSamplesThreshold         int           `koanf:"leaderless_samples_threshold"`
@@ -57,6 +64,14 @@ type DelinquentSlotDistanceOverride struct {
 }
 
 func (f *Failover) Validate() error {
+	if f.CommandTimeoutDuration < 0 || f.ReconcileIntervalDuration < 0 {
+		return fmt.Errorf("failover command and reconciliation durations must be positive")
+	}
+	if f.Reconcile.Command != "" {
+		if err := f.Reconcile.Validate(); err != nil {
+			return fmt.Errorf("failover.reconcile: %w", err)
+		}
+	}
 	// failover.poll_interval must be greater than zero
 	if f.PollIntervalDuration == 0 {
 		return fmt.Errorf("failover.poll_interval_duration must be greater than zero")
@@ -196,6 +211,11 @@ func (f *Failover) Validate() error {
 
 // RenderRoleCommands renders the failover commands for a given role if they have templated strings
 func (f *Failover) RenderRoleCommands(data RoleCommandTemplateData) (err error) {
+	if f.Reconcile.Command != "" {
+		if err := f.Reconcile.RenderCommands(data); err != nil {
+			return fmt.Errorf("failover.reconcile: %w", err)
+		}
+	}
 	err = f.Active.RenderCommands(data)
 	if err != nil {
 		return fmt.Errorf("failed to render command template strings for failover.active.command: %w", err)
@@ -240,6 +260,13 @@ func (f *Failover) PeerIPPriorityRankMap(selfIP string) map[string]int {
 
 // SetDefaults sets default values for the failover configuration
 func (f *Failover) SetDefaults() {
+	if f.CommandTimeoutDuration == 0 {
+		f.CommandTimeoutDuration = 2 * time.Minute
+	}
+	if f.ReconcileIntervalDuration == 0 {
+		f.ReconcileIntervalDuration = 15 * time.Second
+	}
+	f.Reconcile.Name = "reconcile"
 	if f.PollIntervalDuration == 0 {
 		f.PollIntervalDuration = 5 * time.Second
 	}
@@ -248,6 +275,9 @@ func (f *Failover) SetDefaults() {
 	}
 	if f.SelfHealthy.MinimumDuration == 0 {
 		f.SelfHealthy.MinimumDuration = 30 * time.Second
+	}
+	if f.SelfHealthy.MaxSlotDistance == 0 {
+		f.SelfHealthy.MaxSlotDistance = 32
 	}
 	if f.SelfHealthy.PollIntervalDuration == 0 {
 		f.SelfHealthy.PollIntervalDuration = 2 * time.Second

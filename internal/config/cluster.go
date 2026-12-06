@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"github.com/sol-strategies/solana-validator-ha/internal/logging"
 	"net/url"
 	"time"
 
@@ -38,11 +39,11 @@ func (c *Cluster) Validate() error {
 	for _, rpcURL := range c.RPCURLs {
 		parsedURL, err := url.Parse(rpcURL)
 		if err != nil {
-			return fmt.Errorf("cluster.rpc_urls must be a list of valid RPC URLs: %w", err)
+			return fmt.Errorf("cluster.rpc_urls must be a list of valid RPC URLs: %w", logging.RedactError(err))
 		}
 		// Additional validation: must have a scheme and host
 		if parsedURL.Scheme == "" || parsedURL.Host == "" {
-			return fmt.Errorf("cluster.rpc_urls must be a list of valid RPC URLs: invalid URL %s", rpcURL)
+			return fmt.Errorf("cluster.rpc_urls must be a list of valid RPC URLs: invalid URL %s", logging.Redact(rpcURL))
 		}
 	}
 

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"text/template"
@@ -27,6 +28,7 @@ type Role struct {
 }
 
 type RoleCommandRunOptions struct {
+	Context      context.Context
 	DryRun       bool
 	LoggerPrefix string
 	LoggerArgs   []any
@@ -141,6 +143,7 @@ func (r *Role) RunCommand(opts RoleCommandRunOptions) error {
 	}
 
 	err := command.Run(command.RunOptions{
+		Context:      opts.Context,
 		Name:         r.Name,
 		Command:      r.Command,
 		Args:         r.Args,

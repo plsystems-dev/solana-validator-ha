@@ -1,9 +1,13 @@
 package command
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -624,4 +628,59 @@ echo "PATH: $PATH"
 
 	err := Run(opts)
 	assert.NoError(t, err, "expected command with empty env vars to succeed")
+}
+
+// Large unterminated output must be drained without losing the final
+// diagnostic or retaining the entire output in the returned error.
+func TestRun_StreamingFailureRetainsBoundedStderrTail(t *testing.T) {
+	const reason = "cannot positively fence peer; staying passive"
+	output := strings.Repeat("x", 256*1024)
+	script := createTestScript(t, "printf '%s' 'stdout-"+output+"'\nprintf '%s' 'discarded-prefix-"+output+"\n"+reason+"' >&2\nexit 7", 7)
+	defer os.Remove(script)
+
+	err := Run(RunOptions{Command: script, StreamOutput: true})
+	require.ErrorContains(t, err, reason)
+	require.Contains(t, err.Error(), "exit status 7")
+	require.NotContains(t, err.Error(), "discarded-prefix")
+	require.NotContains(t, err.Error(), "stdout-")
+	require.LessOrEqual(t, len(err.Error()), 4096+64)
+	var exitErr *exec.ExitError
+	require.True(t, errors.As(err, &exitErr))
+	require.Equal(t, 7, exitErr.ExitCode())
+}
+
+func TestRun_StreamingDoesNotWaitForBackgroundDescendant(t *testing.T) {
+	for _, exitCode := range []int{0, 7} {
+		t.Run(strconv.Itoa(exitCode), func(t *testing.T) {
+			pidFile := filepath.Join(t.TempDir(), "child.pid")
+			t.Cleanup(func() {
+				data, err := os.ReadFile(pidFile)
+				if err != nil {
+					return
+				}
+				pid, err := strconv.Atoi(string(data))
+				if err != nil {
+					return
+				}
+				process, err := os.FindProcess(pid)
+				if err == nil {
+					_ = process.Kill()
+				}
+			})
+			start := time.Now()
+			err := Run(RunOptions{
+				Command: "/bin/sh", StreamOutput: true,
+				Args: []string{"-c", `sleep 30 & printf '%s' "$!" > "$1"; printf 'final diagnostic' >&2; exit "$2"`, "test", pidFile, strconv.Itoa(exitCode)},
+			})
+			require.Less(t, time.Since(start), 5*time.Second)
+			if exitCode == 0 {
+				require.ErrorIs(t, err, exec.ErrWaitDelay)
+			} else {
+				require.ErrorContains(t, err, "final diagnostic")
+				var exitErr *exec.ExitError
+				require.True(t, errors.As(err, &exitErr))
+				require.Equal(t, exitCode, exitErr.ExitCode())
+			}
+		})
+	}
 }

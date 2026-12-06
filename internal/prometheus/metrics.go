@@ -3,6 +3,7 @@ package prometheus
 import (
 	"fmt"
 	"net/http"
+	"sync"
 
 	"github.com/charmbracelet/log"
 	"github.com/prometheus/client_golang/prometheus"
@@ -11,6 +12,7 @@ import (
 	"github.com/sol-strategies/solana-validator-ha/internal/cache"
 	"github.com/sol-strategies/solana-validator-ha/internal/config"
 	"github.com/sol-strategies/solana-validator-ha/internal/consensus"
+	"github.com/sol-strategies/solana-validator-ha/internal/recording"
 )
 
 const (
@@ -39,6 +41,7 @@ type Metrics struct {
 	config           *config.Config
 	logger           *log.Logger
 	cache            *cache.Cache
+	serverMu         sync.Mutex
 	server           *http.Server
 	registry         *prometheus.Registry
 	commonLabelNames []string
@@ -50,6 +53,11 @@ type Metrics struct {
 	failoverStatus         *prometheus.GaugeVec
 	updateAvailable        *prometheus.GaugeVec
 	recordingWriteFailures prometheus.Counter
+	loopCompleted          prometheus.Gauge
+	observationSuccess     prometheus.Gauge
+	commandStarted         prometheus.Gauge
+	commandInProgress      prometheus.Gauge
+	observationAvailable   prometheus.Gauge
 
 	// Consensus metrics
 	consensusPhase           *prometheus.GaugeVec
@@ -152,6 +160,12 @@ func (m *Metrics) initMetrics() {
 		Help: "Total failover recording checkpoint or finalization write failures",
 	})
 
+	m.loopCompleted = prometheus.NewGauge(prometheus.GaugeOpts{Name: metricsNamespacePrefix + "decision_loop_completed_timestamp_seconds", Help: "Last completed decision loop"})
+	m.observationSuccess = prometheus.NewGauge(prometheus.GaugeOpts{Name: metricsNamespacePrefix + "observation_success_timestamp_seconds", Help: "Last successful cluster and local identity observation"})
+	m.commandStarted = prometheus.NewGauge(prometheus.GaugeOpts{Name: metricsNamespacePrefix + "command_started_timestamp_seconds", Help: "Start of the latest bounded command sequence"})
+	m.commandInProgress = prometheus.NewGauge(prometheus.GaugeOpts{Name: metricsNamespacePrefix + "command_in_progress", Help: "Whether a bounded helper is running"})
+	m.observationAvailable = prometheus.NewGauge(prometheus.GaugeOpts{Name: metricsNamespacePrefix + "observation_available", Help: "Whether the latest observation succeeded"})
+	m.registry.MustRegister(m.loopCompleted, m.observationSuccess, m.commandStarted, m.commandInProgress, m.observationAvailable)
 	m.initConsensusMetrics()
 
 	// Register all metrics
@@ -161,6 +175,10 @@ func (m *Metrics) initMetrics() {
 	m.registry.MustRegister(m.failoverStatus)
 	m.registry.MustRegister(m.updateAvailable)
 	m.registry.MustRegister(m.recordingWriteFailures)
+	m.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: metricsNamespacePrefix + "recording_queue_dropped_writes_total",
+		Help: "Recording jobs dropped because the bounded writer queue is full",
+	}, func() float64 { return float64(recording.DroppedWrites()) }))
 
 	m.registry.MustRegister(m.consensusPhase)
 	m.registry.MustRegister(m.alpenglowGenesisSlot)
@@ -229,14 +247,17 @@ func (m *Metrics) StartServer(port int) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{}))
 
-	m.server = &http.Server{
+	server := &http.Server{
 		Addr:    fmt.Sprintf(":%d", port),
 		Handler: mux,
 	}
+	m.serverMu.Lock()
+	m.server = server
+	m.serverMu.Unlock()
 
 	m.logger.Debug("starting Prometheus metrics server", "port", port)
 
-	err := m.server.ListenAndServe()
+	err := server.ListenAndServe()
 	if err != nil {
 		m.logger.Error("Prometheus metrics server failed", "error", err)
 	}
@@ -245,8 +266,11 @@ func (m *Metrics) StartServer(port int) error {
 
 // StopServer stops the Prometheus metrics HTTP server
 func (m *Metrics) StopServer() error {
-	if m.server != nil {
-		return m.server.Close()
+	m.serverMu.Lock()
+	server := m.server
+	m.serverMu.Unlock()
+	if server != nil {
+		return server.Close()
 	}
 	return nil
 }
@@ -261,6 +285,23 @@ func (m *Metrics) RefreshMetrics() {
 	m.logger.Debug("refreshing metrics from cache")
 	state := m.cache.GetState()
 
+	if !state.LoopCompletedAt.IsZero() {
+		m.loopCompleted.Set(float64(state.LoopCompletedAt.Unix()))
+	}
+	if !state.ObservationAt.IsZero() {
+		m.observationSuccess.Set(float64(state.ObservationAt.Unix()))
+	}
+	if !state.CommandStartedAt.IsZero() {
+		m.commandStarted.Set(float64(state.CommandStartedAt.Unix()))
+	}
+	m.commandInProgress.Set(0)
+	if state.CommandInProgress {
+		m.commandInProgress.Set(1)
+	}
+	m.observationAvailable.Set(0)
+	if state.ObservationOK {
+		m.observationAvailable.Set(1)
+	}
 	m.exportMetricMetadata(&state)
 	m.exportMetricPeerCount(&state)
 	m.exportMetricSelfInGossip(&state)
@@ -313,6 +354,7 @@ func (m *Metrics) exportMetricSelfInGossip(state *cache.State) {
 }
 
 func (m *Metrics) exportMetricFailoverStatus(state *cache.State) {
+	m.failoverStatus.Reset()
 	m.failoverStatus.
 		With(
 			m.mergeLabels(

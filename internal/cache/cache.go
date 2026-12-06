@@ -34,7 +34,13 @@ type State struct {
 	Alpenglow *AlpenglowState
 
 	// Timestamps
-	LastUpdated time.Time
+	LastUpdated       time.Time
+	LoopCompletedAt   time.Time
+	ObservationAt     time.Time
+	ObservationOK     bool
+	CommandStartedAt  time.Time
+	CommandInProgress bool
+	CommandFailed     bool
 }
 
 // AlpenglowState holds the signals that are only tracked while the cluster runs Alpenglow.
@@ -64,6 +70,12 @@ func (c *Cache) UpdateState(state State) {
 	defer c.mu.Unlock()
 
 	state.UpdateAvailable = c.state.UpdateAvailable
+	state.LoopCompletedAt = c.state.LoopCompletedAt
+	state.ObservationAt = c.state.ObservationAt
+	state.ObservationOK = c.state.ObservationOK
+	state.CommandStartedAt = c.state.CommandStartedAt
+	state.CommandInProgress = c.state.CommandInProgress
+	state.CommandFailed = c.state.CommandFailed
 	state.LastUpdated = time.Now()
 	c.state = state
 }
@@ -82,4 +94,37 @@ func (c *Cache) GetState() State {
 	defer c.mu.RUnlock()
 
 	return c.state
+}
+
+func (c *Cache) Observe(ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.state.ObservationOK = ok
+	if ok {
+		c.state.ObservationAt = time.Now()
+	}
+}
+func (c *Cache) CompleteLoop() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.state.LoopCompletedAt = time.Now()
+}
+func (c *Cache) StartCommand(status string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.state.CommandInProgress = true
+	c.state.CommandStartedAt = time.Now()
+	c.state.CommandFailed = false
+	c.state.FailoverStatus = status
+}
+func (c *Cache) FinishCommand(failed bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.state.CommandInProgress = false
+	c.state.CommandFailed = failed
+	if failed {
+		c.state.FailoverStatus = "command_failed"
+	} else {
+		c.state.FailoverStatus = "idle"
+	}
 }

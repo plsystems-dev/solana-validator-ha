@@ -97,19 +97,12 @@ func TestEnsureHAState_NotVotingActiveWithoutPeerStaysActive(t *testing.T) {
 	}
 }
 
-func TestEnsureHAState_NotVotingActiveWithPeerDemotes(t *testing.T) {
+func TestEnsureHAState_NotVotingActiveWithPeerRetainsOwnership(t *testing.T) {
 	dir := t.TempDir()
 	manager := newNotVotingActive(t, map[string]gossip.PeerState{"peer1": {IP: "192.168.1.101", Name: "peer1"}}, dir)
-
 	manager.ensureHAState()
-
-	if got := manager.cache.GetState().FailoverStatus; got != "becoming_passive" {
-		t.Errorf("FailoverStatus = %q, want becoming_passive: a visible peer can take over", got)
-	}
-	// the stub keeps answering with the active identity, so the dry-run demotion is not confirmed
-	if got := waitForRecordingOutcome(t, dir); got != outcomeDemotionFailed {
-		t.Errorf("recording outcome = %q, want %q", got, outcomeDemotionFailed)
-	}
+	require.Zero(t, manager.cache.GetState().CommandStartedAt, "a visible peer is not a ready destination")
+	require.Equal(t, outcomeNotVotingRetainedActive, waitForRecordingOutcome(t, dir))
 }
 
 func TestEnsureHAState_RepeatedNoActionOutcomeIsRecordedOnce(t *testing.T) {
@@ -143,25 +136,16 @@ func TestEnsureHAState_RepeatedNoActionOutcomeIsRecordedOnce(t *testing.T) {
 	}
 }
 
-func TestEnsureHAState_DifferentOutcomeAfterRepeatIsRecorded(t *testing.T) {
+func TestEnsureHAState_VisiblePeerDoesNotChangeRetentionOutcome(t *testing.T) {
 	dir := t.TempDir()
 	manager := newNotVotingActive(t, map[string]gossip.PeerState{}, dir)
 	manager.ensureHAState()
 	manager.ensureHAState()
 	waitForRecordings(t, dir, 1)
-
-	// a peer comes up while our votes are still not landing: the demotion must be recorded
 	seedGossipPeers(manager, map[string]gossip.PeerState{"peer1": {IP: "192.168.1.101", Name: "peer1"}})
 	manager.ensureHAState()
-
-	outcomes := waitForRecordings(t, dir, 2)
-	found := false
-	for _, got := range outcomes {
-		found = found || got == outcomeDemotionFailed
-	}
-	if !found {
-		t.Errorf("recording outcomes = %v, want one %q", outcomes, outcomeDemotionFailed)
-	}
+	require.Zero(t, manager.cache.GetState().CommandStartedAt)
+	require.Equal(t, []string{outcomeNotVotingRetainedActive}, waitForRecordings(t, dir, 1))
 }
 
 // waitForRecordingWrites puts a separate recording behind the pending jobs in the

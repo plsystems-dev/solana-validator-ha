@@ -12,8 +12,8 @@ import (
 	solanagorpc "github.com/solana-foundation/solana-go/v2/rpc"
 )
 
-// voterSetRecheckInterval is how long an answer about voter-set membership is reused while the
-// votes stay missing. Agave builds the voter set once per epoch, so it rarely changes.
+// Membership is reused only within an observed epoch and unchanged account state.
+// The interval also bounds caching when the targeted account diagnostic is unavailable.
 const voterSetRecheckInterval = 10 * time.Minute
 
 // voterSetCheck is the last answer about whether a vote account is in the Alpenglow voter set.
@@ -22,6 +22,8 @@ type voterSetCheck struct {
 	// excludedWhy says why the account is left out; empty when it is in the voter set.
 	excludedWhy string
 	checkedAt   time.Time
+	epoch       uint64
+	epochKnown  bool
 }
 
 // voterSetExclusion says why a vote account is left out of the Alpenglow voter set, or returns
@@ -36,7 +38,14 @@ type voterSetCheck struct {
 // an account is treated as a candidate, so it can wrongly exclude an account sharing its identity.
 func (p *State) voterSetExclusion(ctx context.Context, votePubkey solana.PublicKey) (string, error) {
 	now := p.now()
-	if c := p.voterSet; c.votePubkey.Equals(votePubkey) && now.Sub(c.checkedAt) < voterSetRecheckInterval {
+	epoch, epochErr := p.clusterRPC.GetEpoch(ctx)
+	if epochErr != nil {
+		return "", fmt.Errorf("cannot validate voter-set epoch: %w", epochErr)
+	}
+	if p.voterSet.epochKnown && p.voterSet.epoch != epoch {
+		p.endUnvotedSpell()
+	}
+	if c := p.voterSet; c.votePubkey.Equals(votePubkey) && c.epochKnown && c.epoch == epoch && now.Sub(c.checkedAt) < voterSetRecheckInterval {
 		return c.excludedWhy, nil
 	}
 	accounts, err := p.clusterRPC.GetVoteAccounts(ctx, &solanagorpc.GetVoteAccountsOpts{Commitment: solanagorpc.CommitmentProcessed})
@@ -53,7 +62,7 @@ func (p *State) voterSetExclusion(ctx context.Context, votePubkey solana.PublicK
 		return "", fmt.Errorf("failed to get BLS pubkeys: %w", err)
 	}
 	why := voterSetExclusionReason(votePubkey, staked, keys)
-	p.voterSet = voterSetCheck{votePubkey: votePubkey, excludedWhy: why, checkedAt: now}
+	p.voterSet = voterSetCheck{votePubkey: votePubkey, excludedWhy: why, checkedAt: now, epoch: epoch, epochKnown: true}
 	return why, nil
 }
 
@@ -106,12 +115,14 @@ func countFunc[T any](items []T, match func(T) bool) int {
 	return n
 }
 
-// unvotedHolders tracks a vote account whose votes have not landed, and every IP that has held
-// the active identity since. HA peers share one vote account, so when the identity has moved and
-// the votes still do not land, the fault is with the account and another failover cannot help.
+// Two failed hosts suggest checking the shared account before another handover.
+// This is a bounded retry pause, not proof that a host cannot recover.
+const ineffectiveRetryCooldown = 5 * time.Minute
+
 type unvotedHolders struct {
 	votePubkey solana.PublicKey
 	ips        []string
+	retryAt    time.Time
 }
 
 // failoverIneffective records that the node at ip holds the active identity while votePubkey's
@@ -119,6 +130,12 @@ type unvotedHolders struct {
 // why lists the IPs that held it. endUnvotedSpell ends the spell.
 func (p *State) failoverIneffective(ip string, votePubkey solana.PublicKey) (why string, ineffective bool) {
 	h := &p.unvotedHolders
+	if ip == "" {
+		return "", false
+	}
+	if !h.retryAt.IsZero() && !p.now().Before(h.retryAt) {
+		*h = unvotedHolders{}
+	}
 	if !h.votePubkey.Equals(votePubkey) {
 		*h = unvotedHolders{votePubkey: votePubkey}
 	}
@@ -128,7 +145,10 @@ func (p *State) failoverIneffective(ip string, votePubkey solana.PublicKey) (why
 	if len(h.ips) < 2 {
 		return "", false
 	}
-	return fmt.Sprintf("votes have not landed while the active identity was held by %s", strings.Join(h.ips, ", ")), true
+	if h.retryAt.IsZero() {
+		h.retryAt = p.now().Add(ineffectiveRetryCooldown)
+	}
+	return fmt.Sprintf("votes did not land on %s; retry permitted after %s or fresh account/epoch/vote recovery evidence", strings.Join(h.ips, ", "), h.retryAt.Format(time.RFC3339)), true
 }
 
 // endUnvotedSpell is called when the active's votes land. It forgets the nodes that held the

@@ -3,6 +3,8 @@ package ha
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -68,6 +70,29 @@ func TestObserveRecording_CapturesTransientRPCIncident(t *testing.T) {
 // mockPublicIPFuncError is a mock function that returns an error
 func mockPublicIPFuncError() (string, error) {
 	return "", assert.AnError
+}
+
+func identityRPCServer(t *testing.T, pubkey string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID any `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]interface{}{
+			"jsonrpc": "2.0", "id": req.ID,
+			"result": map[string]string{"identity": pubkey},
+		}); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
 }
 
 func createTestConfig() *config.Config {
@@ -733,7 +758,8 @@ func TestManager_EnsurePassive_Success(t *testing.T) {
 
 	// Verify that cache was updated with becoming_passive status
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_passive", state.FailoverStatus)
+	assert.False(t, state.CommandStartedAt.IsZero())
+	assert.False(t, state.CommandInProgress)
 }
 
 func TestManager_EnsurePassive_WithPreHookError(t *testing.T) {
@@ -759,7 +785,8 @@ func TestManager_EnsurePassive_WithPreHookError(t *testing.T) {
 
 	// Verify that cache was updated with becoming_passive status
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_passive", state.FailoverStatus)
+	assert.False(t, state.CommandStartedAt.IsZero())
+	assert.False(t, state.CommandInProgress)
 }
 
 func TestManager_EnsurePassive_WithCommandError(t *testing.T) {
@@ -783,7 +810,8 @@ func TestManager_EnsurePassive_WithCommandError(t *testing.T) {
 
 	// Verify that cache was updated with becoming_passive status
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_passive", state.FailoverStatus)
+	assert.False(t, state.CommandStartedAt.IsZero())
+	assert.False(t, state.CommandInProgress)
 }
 
 func TestManager_EnsurePassive_WithRPCError(t *testing.T) {
@@ -805,7 +833,8 @@ func TestManager_EnsurePassive_WithRPCError(t *testing.T) {
 
 	// Verify that cache was updated with becoming_passive status
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_passive", state.FailoverStatus)
+	assert.False(t, state.CommandStartedAt.IsZero())
+	assert.False(t, state.CommandInProgress)
 }
 
 func TestManager_EnsurePassive_WithNotPassiveAfterCommand(t *testing.T) {
@@ -827,7 +856,8 @@ func TestManager_EnsurePassive_WithNotPassiveAfterCommand(t *testing.T) {
 
 	// Verify that cache was updated with becoming_passive status
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_passive", state.FailoverStatus)
+	assert.False(t, state.CommandStartedAt.IsZero())
+	assert.False(t, state.CommandInProgress)
 }
 
 func TestManager_EnsurePassive_WithNotInGossip(t *testing.T) {
@@ -849,7 +879,8 @@ func TestManager_EnsurePassive_WithNotInGossip(t *testing.T) {
 
 	// Verify that cache was updated with becoming_passive status
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_passive", state.FailoverStatus)
+	assert.False(t, state.CommandStartedAt.IsZero())
+	assert.False(t, state.CommandInProgress)
 }
 
 func TestManager_EnsureActive_Success(t *testing.T) {
@@ -871,7 +902,8 @@ func TestManager_EnsureActive_Success(t *testing.T) {
 
 	// Verify that cache was updated with becoming_active status
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_active", state.FailoverStatus)
+	assert.False(t, state.CommandStartedAt.IsZero())
+	assert.False(t, state.CommandInProgress)
 }
 
 func TestManager_EnsureActive_WithPreHookError(t *testing.T) {
@@ -897,7 +929,8 @@ func TestManager_EnsureActive_WithPreHookError(t *testing.T) {
 
 	// Verify that cache was updated with becoming_active status
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_active", state.FailoverStatus)
+	assert.False(t, state.CommandStartedAt.IsZero())
+	assert.False(t, state.CommandInProgress)
 }
 
 func TestManager_EnsureActive_WithCommandError(t *testing.T) {
@@ -921,7 +954,8 @@ func TestManager_EnsureActive_WithCommandError(t *testing.T) {
 
 	// Verify that cache was updated with becoming_active status
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_active", state.FailoverStatus)
+	assert.False(t, state.CommandStartedAt.IsZero())
+	assert.False(t, state.CommandInProgress)
 }
 
 func TestManager_EnsureActive_WithRPCError(t *testing.T) {
@@ -943,7 +977,8 @@ func TestManager_EnsureActive_WithRPCError(t *testing.T) {
 
 	// Verify that cache was updated with becoming_active status
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_active", state.FailoverStatus)
+	assert.False(t, state.CommandStartedAt.IsZero())
+	assert.False(t, state.CommandInProgress)
 }
 
 func TestManager_EnsureActive_WithNotActiveAfterCommand(t *testing.T) {
@@ -965,7 +1000,8 @@ func TestManager_EnsureActive_WithNotActiveAfterCommand(t *testing.T) {
 
 	// Verify that cache was updated with becoming_active status
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_active", state.FailoverStatus)
+	assert.False(t, state.CommandStartedAt.IsZero())
+	assert.False(t, state.CommandInProgress)
 }
 
 func TestManager_EnsureActive_WithDryRun(t *testing.T) {
@@ -988,7 +1024,8 @@ func TestManager_EnsureActive_WithDryRun(t *testing.T) {
 
 	// Verify that cache was updated with becoming_active status
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_active", state.FailoverStatus)
+	assert.False(t, state.CommandStartedAt.IsZero())
+	assert.False(t, state.CommandInProgress)
 }
 
 func TestManager_EnsurePassive_WithDryRun(t *testing.T) {
@@ -1011,7 +1048,8 @@ func TestManager_EnsurePassive_WithDryRun(t *testing.T) {
 
 	// Verify that cache was updated with becoming_passive status
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_passive", state.FailoverStatus)
+	assert.False(t, state.CommandStartedAt.IsZero())
+	assert.False(t, state.CommandInProgress)
 }
 
 // seedGossipPeers adds synthetic peer states to the manager's gossip state without
@@ -1149,8 +1187,7 @@ func TestEnsureHAState_DelinquencyBypass_Enabled(t *testing.T) {
 
 	// If the delinquency bypass fired, ensurePassive was called and cache reflects it.
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_passive", state.FailoverStatus,
-		"delinquency bypass should trigger ensurePassive path, not return 'no failover required'")
+	assert.True(t, state.CommandStartedAt.IsZero(), "a delinquent active is fenced by a ready peer, never demoted from gossip alone")
 }
 
 // TestEnsureHAState_DelinquencyBypass_Disabled verifies that when failover.delinquency_bypass
@@ -1211,6 +1248,8 @@ func TestEnsureHAState_BelowThreshold_NoDelinquency_NoFailover(t *testing.T) {
 // the check and proceeds all the way to ensureActive(), setting cache to "becoming_active".
 func TestEnsureHAState_DelinquencyBypass_Rank0_ProceedsToEnsureActive(t *testing.T) {
 	cfg := createTestConfig()
+	server := identityRPCServer(t, cfg.Validator.Identities.PassivePubkey())
+	cfg.Validator.RPCURL = server.URL
 	cfg.Failover.LeaderlessSamplesThreshold = 3
 	cfg.Failover.DelinquencyBypass = true
 	// rank-0 by IP: self (185.0.0.1) < peer (186.0.0.1)
@@ -1244,6 +1283,77 @@ func TestEnsureHAState_DelinquencyBypass_Rank0_ProceedsToEnsureActive(t *testing
 	// ensureActive() sets cache to "becoming_active". Reaching it proves the fix works:
 	// the old LeaderlessSamplesBelowThreshold check no longer aborts rank-0 takeovers.
 	state := manager.cache.GetState()
-	assert.Equal(t, "becoming_active", state.FailoverStatus,
+	assert.False(t, state.CommandStartedAt.IsZero(),
 		"rank-0 delinquency bypass should proceed to ensureActive() regardless of leaderless count")
+}
+
+func TestEnsureHAState_UnexpectedIdentityCannotPromote(t *testing.T) {
+	cfg := createTestConfig()
+	server := identityRPCServer(t, "11111111111111111111111111111111")
+	cfg.Validator.RPCURL = server.URL
+	manager := NewManager(NewManagerOptions{Cfg: cfg, GetPublicIPFunc: mockPublicIPFunc})
+	require.NoError(t, manager.initialize())
+	manager.gossipState.SetRefreshNoOpForTest(true)
+	seedGossipPeers(manager, map[string]gossip.PeerState{
+		"test-validator": {IP: "192.168.1.100", Name: "test-validator", LastSeenActive: false},
+		"peer1":          {IP: "192.168.1.101", Name: "peer1", LastSeenActive: false},
+	})
+	manager.gossipState.LeaderlessSamplesCount = cfg.Failover.LeaderlessSamplesThreshold
+	manager.localState.SetForceHealthyForTest(true)
+	manager.localState.SetHealthySinceForTest(time.Now().Add(-time.Hour))
+	manager.ensureHAState()
+	require.Equal(t, "idle", manager.cache.GetState().FailoverStatus,
+		"a healthy node with an unrelated identity must never enter the active transition")
+}
+
+func TestEnsureHAState_RecordsActivationCommandFailure(t *testing.T) {
+	const reason = "cannot positively fence peer; staying passive"
+	cfg := createTestConfig()
+	server := identityRPCServer(t, cfg.Validator.Identities.PassivePubkey())
+	cfg.Validator.RPCURL = server.URL
+	cfg.Failover.DryRun = false
+	cfg.Failover.Active = config.Role{
+		Name: "active", Command: "/bin/sh",
+		Args: []string{"-c", "printf '%s\\n' '" + reason + "' >&2; exit 1"},
+	}
+	cfg.Failover.Recording = config.Recording{Enabled: true, OutputDir: t.TempDir()}
+	manager := NewManager(NewManagerOptions{Cfg: cfg, GetPublicIPFunc: mockPublicIPFunc})
+	require.NoError(t, manager.initialize())
+	t.Cleanup(manager.cancel)
+	manager.gossipState.SetRefreshNoOpForTest(true)
+	seedGossipPeers(manager, map[string]gossip.PeerState{
+		"test-validator": {IP: manager.peerSelf.IP, Name: "test-validator", Pubkey: cfg.Validator.Identities.PassivePubkey()},
+	})
+	manager.gossipState.LeaderlessSamplesCount = cfg.Failover.LeaderlessSamplesThreshold
+	manager.localState.SetForceHealthyForTest(true)
+	manager.localState.SetHealthySinceForTest(time.Now().Add(-time.Hour))
+
+	// Exercise the real subprocess through the complete decision/recording
+	// path with the same failure seen in the incident.
+	manager.ensureHAState()
+
+	var event struct {
+		Timeline []recording.TimelineEntry `json:"timeline"`
+		Outcome  *struct {
+			Result string `json:"result"`
+			ToNode string `json:"to_node"`
+			Error  string `json:"error"`
+		} `json:"outcome"`
+	}
+	require.Eventually(t, func() bool {
+		files, globErr := filepath.Glob(filepath.Join(cfg.Failover.Recording.OutputDir, "*-recording.json"))
+		if globErr != nil || len(files) != 1 {
+			return false
+		}
+		data, readErr := os.ReadFile(files[0])
+		return readErr == nil && json.Unmarshal(data, &event) == nil && event.Outcome != nil
+	}, time.Second, time.Millisecond)
+	require.Equal(t, "activation_failed", event.Outcome.Result)
+	require.Equal(t, "unknown", event.Outcome.ToNode)
+	require.Contains(t, event.Outcome.Error, reason)
+	require.Contains(t, event.Outcome.Error, "exit status 1")
+	require.NotEmpty(t, event.Timeline)
+	last := event.Timeline[len(event.Timeline)-1]
+	require.Equal(t, "ensure_active_failed", last.Event)
+	require.Contains(t, last.Detail, reason)
 }

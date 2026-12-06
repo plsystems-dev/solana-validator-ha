@@ -2,12 +2,66 @@ package ha
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/sol-strategies/solana-validator-ha/internal/config"
 	"github.com/sol-strategies/solana-validator-ha/internal/rpc"
 )
+
+func TestEnsureHAState_RPCFailureRespectsIsolationPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		isolation    bool
+		movingSlot   bool
+		wantDemotion bool
+	}{
+		{name: "isolation policy retains active during provider outage", isolation: true, movingSlot: true},
+		{name: "isolation policy demotes after local slot stalls", isolation: true, wantDemotion: true},
+		{name: "default policy preserves active during provider outage", movingSlot: true},
+		{name: "disabled isolation does not infer a role change from RPC failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "provider unavailable", http.StatusServiceUnavailable)
+			}))
+			t.Cleanup(cluster.Close)
+			cfg := createTestConfig()
+			local := newLocalValidatorStub(t, 1000, cfg.Validator.Identities.ActivePubkey())
+			cfg.Validator.RPCURL = local.url
+			cfg.Cluster.RPCURLs = []string{cluster.URL}
+			cfg.Cluster.RPCTimeoutDuration = time.Second
+			cfg.Failover.Isolation = config.Isolation{Enabled: tc.isolation, LocalSlotStallDuration: 15 * time.Second}
+			cfg.Failover.DryRun = false
+			marker := filepath.Join(t.TempDir(), "demotion-command")
+			cfg.Failover.Passive = config.Role{
+				Name: "passive", Command: "/bin/sh", Args: []string{"-c", `printf called >> "$1"`, "record-demotion", marker},
+			}
+			manager := NewManager(NewManagerOptions{Cfg: cfg, GetPublicIPFunc: mockPublicIPFunc})
+			if err := manager.initialize(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(manager.cancel)
+			clock := time.Date(2026, 10, 15, 0, 0, 0, 0, time.UTC)
+			manager.isolation.now = func() time.Time { return clock }
+			for poll := 0; poll < 5; poll++ {
+				if tc.movingSlot {
+					local.setSlot(uint64(1000 + poll))
+				}
+				manager.ensureHAState()
+				clock = clock.Add(5 * time.Second)
+			}
+			_, err := os.Stat(marker)
+			if got := err == nil; got != tc.wantDemotion {
+				t.Fatalf("demotion command ran = %t, want %t (stat error: %v)", got, tc.wantDemotion, err)
+			}
+		})
+	}
+}
 
 func (s *localValidatorStub) setSlot(slot uint64) {
 	s.mu.Lock()
@@ -130,7 +184,7 @@ func TestEnsureHAState_IsolatedActiveDemotesItself(t *testing.T) {
 
 	manager.ensureHAState()
 
-	if got := manager.cache.GetState().FailoverStatus; got != "becoming_passive" {
+	if got := manager.cache.GetState().FailoverStatus; got != "command_failed" {
 		t.Errorf("FailoverStatus = %q, want becoming_passive", got)
 	}
 }

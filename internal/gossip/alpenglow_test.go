@@ -529,6 +529,7 @@ func TestRefresh_LeaderlessStreakIsVoteOnly(t *testing.T) {
 	})
 	activeGone := newGossipMockRPCServer(t, map[string]interface{}{
 		"getClusterNodes": []interface{}{},
+		"getVoteAccounts": alpenglowVoteAccounts(testProcessedSlot-100, 1000, 9000, false),
 		"getSlot":         testProcessedSlot,
 	})
 	state := newAlpenglowTestState(t, map[string]interface{}{})

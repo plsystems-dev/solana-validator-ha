@@ -3,6 +3,7 @@ package gossip
 import (
 	"context"
 	"fmt"
+	"net"
 	"slices"
 	"sort"
 	"strings"
@@ -33,12 +34,15 @@ const undeclaredPeerName = "config-undeclared-active-peer"
 
 // State represents the state of the peers as seen by the solana network
 type State struct {
+	ctx context.Context
 	// PeerStatesRefreshedAt is the last time the peer states were refreshed
 	PeerStatesRefreshedAt time.Time
 	// peerStatesByName are the peers that are currently in the solana network, keyed by their name
 	peerStatesByName               map[string]PeerState // these are the peers that are currently in the solana network, keyed by their name
 	configPeers                    config.Peers
 	activePubkey                   string
+	voteAccountPubkey              string
+	accountFingerprint             string
 	selfIP                         string
 	clusterRPC                     *rpc.Client
 	logger                         *log.Logger
@@ -117,9 +121,11 @@ type PeerState struct {
 
 // Options are the options for peers state
 type Options struct {
+	Ctx                            context.Context
 	ClusterRPC                     *rpc.Client
 	DelinquentSlotDistanceOverride config.DelinquentSlotDistanceOverride
 	ActivePubkey                   string
+	VoteAccountPubkey              string
 	SelfIP                         string
 	ConfigPeers                    config.Peers
 	LogPrefix                      string
@@ -128,10 +134,15 @@ type Options struct {
 
 // NewState creates a new gossip state
 func NewState(opts Options) *State {
+	if opts.Ctx == nil {
+		opts.Ctx = context.Background()
+	}
 	return &State{
+		ctx:                            opts.Ctx,
 		logger:                         logging.New(opts.LogPrefix, "gossip_state"),
 		clusterRPC:                     opts.ClusterRPC,
 		activePubkey:                   opts.ActivePubkey,
+		voteAccountPubkey:              opts.VoteAccountPubkey,
 		selfIP:                         opts.SelfIP,
 		configPeers:                    opts.ConfigPeers,
 		peerStatesByName:               make(map[string]PeerState),
@@ -170,20 +181,28 @@ func (p *State) Refresh() {
 	p.activeVoteLagKnown = false
 	p.alpenglowVerdict = ""
 
-	// get cluster nodes - if this fails we return an empty state, which should cause its consumer
-	// to check for failovers
-	clusterNodes, err := p.clusterRPC.GetClusterNodes(context.Background())
+	// A failed cluster observation is explicitly marked unknown. Consumers must
+	// not use the empty snapshot to promote or demote a validator.
+	clusterNodes, err := p.clusterRPC.GetClusterNodes(p.ctx)
 	if err != nil {
 		p.lastRefreshHadRPCError = true
 		p.peerStatesByName = latestPeerStatesByName
 		p.PeerStatesRefreshedAt = time.Now().UTC()
-		p.logger.Error("failed to get cluster nodes", "error", err)
+		// An unavailable observer cannot establish a consecutive leaderless streak.
+		// Restart the streak after recovery; never turn provider errors into
+		// evidence for a role change.
+		p.LeaderlessSamplesCount = 0
+		p.streakHasGossipAbsent = false
+		p.logger.Error("failed to get cluster nodes",
+			"error", err,
+			"leaderless_samples_count", p.LeaderlessSamplesCount,
+		)
 		return
 	}
 	p.lastRefreshHadRPCError = false
 
 	if p.consensus.Phase == consensus.PhaseAlpenglow {
-		p.refreshAlpenglowSignals(context.Background())
+		p.refreshAlpenglowSignals(p.ctx)
 	}
 
 	p.logger.Debug("looking for peers in gossip",
@@ -196,8 +215,20 @@ func (p *State) Refresh() {
 	// look through all the returned gossip nodes, looking for the ones that are in the config
 	isLeaderlessSample := true
 	for _, node := range clusterNodes {
-		nodeIP := strings.Split(*node.Gossip, ":")[0]
+		if node == nil {
+			continue
+		}
+		nodeIP, usable := gossipIP(*node)
 		isActiveNode := node.Pubkey.String() == p.activePubkey
+		if !usable {
+			// Gossip addresses are nullable in the RPC API. Missing address metadata
+			// for the signer is unknown observation, never evidence of a dead signer.
+			if isActiveNode {
+				isLeaderlessSample = false
+				p.lastRefreshHadRPCError = true
+			}
+			continue
+		}
 
 		// if the peer is not the config - enjoy the code stench of some nested if statements to figure shit out....
 		if p.isNonConfigDeclaredPeerWithIP(nodeIP) {
@@ -371,6 +402,18 @@ func (p *State) Refresh() {
 		p.logger.Debug("peer still missing", "name", name, "ip", ip)
 	}
 
+	// A partial gossip list cannot override current vote-account evidence. This
+	// check does not invent a signer location: it only prevents a false takeover.
+	if isLeaderlessSample && p.leaderlessReason == "" && p.consensus.Phase == consensus.PhaseAlpenglow && !p.inAlpenglowWarmup() {
+		identity, err := solana.PublicKeyFromBase58(p.activePubkey)
+		if err == nil {
+			node := solanagorpc.GetClusterNodesResult{Pubkey: identity}
+			isLeaderlessSample = !p.applyAlpenglowVerdict(node, p.evaluateAlpenglowVoting(node))
+			if isLeaderlessSample {
+				p.leaderlessReason = LeaderlessReasonGossipAbsent
+			}
+		}
+	}
 	// update state
 	if isLeaderlessSample {
 		p.recordLeaderlessSample()
@@ -556,7 +599,7 @@ func (p *State) isNodeActiveAndVoting(node solanagorpc.GetClusterNodesResult) bo
 	var voteAccounts *solanagorpc.GetVoteAccountsResult
 	if cached, ok := p.votePubkeyCache[identityKey]; ok {
 		opts := buildOpts(&cached)
-		result, err := p.clusterRPC.GetVoteAccounts(context.Background(), &opts)
+		result, err := p.clusterRPC.GetVoteAccounts(p.ctx, &opts)
 		if err != nil {
 			p.logger.Error("failed to get vote accounts", "error", err)
 			return true // forgive rpc error and assume innocence lest we trigger a false-positive failover
@@ -573,7 +616,7 @@ func (p *State) isNodeActiveAndVoting(node solanagorpc.GetClusterNodesResult) bo
 	// unfiltered call - used on first call or after cache eviction; also discovers and caches vote pubkey
 	if voteAccounts == nil {
 		opts := buildOpts(nil)
-		result, err := p.clusterRPC.GetVoteAccounts(context.Background(), &opts)
+		result, err := p.clusterRPC.GetVoteAccounts(p.ctx, &opts)
 		if err != nil {
 			p.logger.Error("failed to get vote accounts", "error", err)
 			return true // forgive rpc error and assume innocence lest we trigger a false-positive failover
@@ -591,7 +634,7 @@ func (p *State) isNodeActiveAndVoting(node solanagorpc.GetClusterNodesResult) bo
 		p.cacheVotePubkey(delinquentVoteAccount)
 
 		// ok we might be legit delinquent but let's check if the node's identity balance is below the rent-exempt balance
-		balance, err := p.clusterRPC.GetBalance(context.Background(), delinquentVoteAccount.NodePubkey)
+		balance, err := p.clusterRPC.GetBalance(p.ctx, delinquentVoteAccount.NodePubkey)
 		if err != nil {
 			p.logger.Error("failed to get balance", "error", err)
 			return true // forgive rpc error and assume innocence lest we trigger a false-positive failover
@@ -609,7 +652,7 @@ func (p *State) isNodeActiveAndVoting(node solanagorpc.GetClusterNodesResult) bo
 		// ohhh shit! we're delinquent - snitch on this guy!
 		label := p.nodeLabel(node)
 		distanceStr := fmt.Sprintf("behind %d slots or more", delinquentSlotDistance)
-		if currentSlot, err := p.clusterRPC.GetSlot(context.Background()); err == nil {
+		if currentSlot, err := p.clusterRPC.GetSlot(p.ctx); err == nil {
 			distance := currentSlot - delinquentVoteAccount.LastVote
 			distanceStr = fmt.Sprintf("behind %d slots >= %d slots allowed", distance, delinquentSlotDistance)
 			p.lastDelinquencyDetail = &DelinquencyDetail{
@@ -790,4 +833,15 @@ func (p *State) isNonConfigDeclaredPeerWithIP(ip string) bool {
 // IPEquals returns true if the IP is equal to the peer's IP
 func (p *PeerState) IPEquals(ip string) bool {
 	return p.IP == ip
+}
+
+func gossipIP(node solanagorpc.GetClusterNodesResult) (string, bool) {
+	if node.Gossip == nil {
+		return "", false
+	}
+	host, _, err := net.SplitHostPort(*node.Gossip)
+	if err != nil || net.ParseIP(host) == nil {
+		return "", false
+	}
+	return host, true
 }
